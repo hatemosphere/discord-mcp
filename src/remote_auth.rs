@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -21,7 +21,7 @@ use crate::discord::Discord;
 const GATEWAY: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 
 #[derive(Debug, Clone)]
-pub enum Step {
+pub(crate) enum Step {
     /// The URL to encode as a QR code.
     Code(String),
     /// Someone scanned the code and is being asked to confirm on their phone.
@@ -30,7 +30,7 @@ pub enum Step {
 
 /// Runs one QR login session to completion and returns the token.
 /// The gateway closes the session after ~2.5 minutes without a scan.
-pub async fn login(discord: &Discord, mut on_step: impl FnMut(Step)) -> Result<String> {
+pub(crate) async fn login(discord: &Discord, mut on_step: impl FnMut(Step)) -> Result<String> {
     let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048)).await??;
     let public_key = key.to_public_key().to_public_key_der()?;
 
@@ -104,7 +104,8 @@ pub async fn login(discord: &Discord, mut on_step: impl FnMut(Step)) -> Result<S
                 let ticket = msg["ticket"]
                     .as_str()
                     .context("remote auth gateway sent no ticket")?;
-                let _ = ws.close(1000u16, "").await;
+                // The gateway's job is done; the ticket exchange is over REST.
+                drop(ws.close(1000u16, "").await);
                 let encrypted = discord
                     .exchange_remote_auth_ticket(&fingerprint, ticket)
                     .await?;
@@ -124,5 +125,5 @@ fn text(payload: &Value) -> Message {
 fn decrypt(key: &RsaPrivateKey, b64: &Value) -> Result<Vec<u8>> {
     let data = STANDARD.decode(b64.as_str().context("missing encrypted field")?)?;
     key.decrypt(Oaep::new::<Sha256>(), &data)
-        .map_err(|_| anyhow!("could not decrypt remote auth payload"))
+        .context("could not decrypt remote auth payload")
 }

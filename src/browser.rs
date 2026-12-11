@@ -104,7 +104,7 @@ const WEBSOCKET_HEADER_ORDER: [&str; 13] = [
     "Sec-WebSocket-Extensions",
 ];
 
-pub fn client() -> Result<wreq::Client> {
+pub(crate) fn client() -> Result<wreq::Client> {
     let emulation = Emulation::builder()
         .profile(PROFILE)
         .platform(Platform::Windows)
@@ -119,7 +119,7 @@ pub fn client() -> Result<wreq::Client> {
 
 /// Loads the login page as a browser tab would, which also collects
 /// Cloudflare's cookies, and reads the build number the web app reports.
-pub async fn fetch_build_number(http: &wreq::Client) -> u64 {
+pub(crate) async fn fetch_build_number(http: &wreq::Client) -> u64 {
     let page = async {
         let html = http
             .get("https://discord.com/login")
@@ -144,16 +144,16 @@ pub async fn fetch_build_number(http: &wreq::Client) -> u64 {
 
 fn parse_build_number(html: &str) -> Option<u64> {
     let key = r#""BUILD_NUMBER":"#;
-    let rest = html[html.find(key)? + key.len()..]
+    let (_, rest) = html.split_once(key)?;
+    let digits = rest
         .trim_start()
-        .trim_start_matches('"');
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok().filter(|&n| n > 0)
+        .trim_start_matches('"')
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?;
+    digits.parse().ok().filter(|&n| n > 0)
 }
 
-pub fn websocket_headers() -> (HeaderMap, OrigHeaderMap) {
+pub(crate) fn websocket_headers() -> (HeaderMap, OrigHeaderMap) {
     (
         static_headers(&WEBSOCKET_HEADERS),
         header_order(&WEBSOCKET_HEADER_ORDER),
@@ -161,7 +161,7 @@ pub fn websocket_headers() -> (HeaderMap, OrigHeaderMap) {
 }
 
 /// What this process presents as: one launch of the web app.
-pub struct Identity {
+pub(crate) struct Identity {
     super_properties: HeaderValue,
     gateway_properties: Value,
     time_spent_session: Value,
@@ -169,7 +169,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    pub fn new(build_number: u64) -> Self {
+    pub(crate) fn new(build_number: u64) -> Self {
         // Key order matches the web app (serde_json's preserve_order).
         let common = json!({
             "os": "Windows",
@@ -211,18 +211,18 @@ impl Identity {
     }
 
     /// The `properties` of a gateway IDENTIFY.
-    pub const fn gateway_properties(&self) -> &Value {
+    pub(crate) const fn gateway_properties(&self) -> &Value {
         &self.gateway_properties
     }
 
     /// The gateway's Update Time Spent Session ID payload: the analytics
     /// heartbeat session this launch reports in `X-Super-Properties`.
-    pub const fn time_spent_session(&self) -> &Value {
+    pub(crate) const fn time_spent_session(&self) -> &Value {
         &self.time_spent_session
     }
 
     /// Headers of an API request from the web app at `referer`.
-    pub fn api_headers(&self, token: Option<&str>, referer: &'static str) -> HeaderMap {
+    pub(crate) fn api_headers(&self, token: Option<&str>, referer: &'static str) -> HeaderMap {
         let mut headers = static_headers(&API_HEADERS);
         headers.insert("x-super-properties", self.super_properties.clone());
         headers.insert("referer", HeaderValue::from_static(referer));
@@ -237,7 +237,7 @@ impl Identity {
     }
 
     /// Headers of the web app's PUT of a file to Discord's cloud storage.
-    pub fn upload_headers(&self) -> HeaderMap {
+    pub(crate) fn upload_headers(&self) -> HeaderMap {
         let mut headers = self.api_headers(None, "https://discord.com/channels/@me");
         for discord_only in [
             "x-debug-options",
@@ -324,18 +324,14 @@ fn random_uuid_v4_bytes() -> [u8; 16] {
 }
 
 fn format_uuid(bytes: [u8; 16]) -> String {
-    let hex = bytes.iter().fold(String::with_capacity(32), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    });
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    let mut uuid = String::with_capacity(36);
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            uuid.push('-');
+        }
+        write!(uuid, "{b:02x}").expect("writing to a String can't fail");
+    }
+    uuid
 }
 
 /// The IANA zone name, as the browser's Intl API reports it.

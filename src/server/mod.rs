@@ -47,14 +47,14 @@ const MAX_FILES: usize = 10;
 type ToolResult<T> = Result<T, String>;
 
 #[derive(Clone)]
-pub struct DiscordServer {
+pub(crate) struct DiscordServer {
     discord: Arc<Discord>,
     login: Arc<Mutex<Option<Arc<login::Session>>>>,
 }
 
 #[tool_router]
 impl DiscordServer {
-    pub fn new(discord: Arc<Discord>) -> Self {
+    pub(crate) fn new(discord: Arc<Discord>) -> Self {
         Self {
             discord,
             login: Arc::default(),
@@ -249,11 +249,11 @@ impl DiscordServer {
             .set_opt("mentions", mentions)
             .set_opt(
                 "max_id",
-                p.before.as_deref().map(snowflake::parse).transpose()?,
+                p.before.as_deref().map(snowflake::parse).transpose().map_err(|e| e.to_string())?,
             )
             .set_opt(
                 "min_id",
-                p.after.as_deref().map(snowflake::parse).transpose()?,
+                p.after.as_deref().map(snowflake::parse).transpose().map_err(|e| e.to_string())?,
             )
             .set_opt("pinned", p.pinned)
             .set_opt("offset", p.offset);
@@ -499,7 +499,7 @@ impl DiscordServer {
         let live = &self.discord.live;
         if !live.is_ready() {
             // Unnamed tags are still usable, so a timeout is not an error.
-            let _ = live.wait_ready(Duration::from_secs(5)).await;
+            drop(live.wait_ready(Duration::from_secs(5)).await);
         }
         for text in texts {
             *text = live.resolve_mentions(text);
@@ -525,10 +525,10 @@ impl DiscordServer {
         if let Some(session) = slot.as_ref()
             && !session.status().is_final()
         {
-            return Ok(session.clone());
+            return Ok(Arc::clone(session));
         }
-        let session = Arc::new(login::Session::start(self.discord.clone()).await?);
-        *slot = Some(session.clone());
+        let session = Arc::new(login::Session::start(Arc::clone(&self.discord)).await?);
+        *slot = Some(Arc::clone(&session));
         Ok(session)
     }
 

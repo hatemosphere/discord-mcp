@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ChannelsParams {
+pub(super) struct ChannelsParams {
     /// Server (guild) ID from `discord_list_guilds`.
     pub guild_id: String,
     /// Only channels whose name contains this (case-insensitive), with their category.
@@ -19,13 +19,13 @@ pub struct ChannelsParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct DmsParams {
+pub(super) struct DmsParams {
     /// Max conversations to return, most recently active first. Default 50.
     pub limit: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ReadParams {
+pub(super) struct ReadParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,
     /// 1-100, default 50.
@@ -39,7 +39,7 @@ pub struct ReadParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct SearchParams {
+pub(super) struct SearchParams {
     /// Search a whole server. Give this or `channel_id`.
     pub guild_id: Option<String>,
     /// Search one channel, thread or DM.
@@ -63,7 +63,7 @@ pub struct SearchParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct SendParams {
+pub(super) struct SendParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,
     /// Message text, Discord markdown, max 2000 characters. May be empty when sending files.
@@ -75,7 +75,7 @@ pub struct SendParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct EditParams {
+pub(super) struct EditParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,
     pub message_id: String,
@@ -84,14 +84,14 @@ pub struct EditParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct MessageParams {
+pub(super) struct MessageParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,
     pub message_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ReactParams {
+pub(super) struct ReactParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,
     pub message_id: String,
@@ -100,13 +100,13 @@ pub struct ReactParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ChannelParams {
+pub(super) struct ChannelParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct MentionsParams {
+pub(super) struct MentionsParams {
     /// Only mentions in this server.
     pub guild_id: Option<String>,
     /// Page back: only mentions before this message ID.
@@ -116,7 +116,7 @@ pub struct MentionsParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ThreadsParams {
+pub(super) struct ThreadsParams {
     /// Forum or text channel ID.
     pub channel_id: String,
     /// Only threads whose title matches this.
@@ -128,7 +128,7 @@ pub struct ThreadsParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct UnreadParams {
+pub(super) struct UnreadParams {
     /// Include muted servers and channels (default false; muted ones with mentions are always shown).
     pub include_muted: Option<bool>,
     /// Max channels, default 30.
@@ -136,7 +136,7 @@ pub struct UnreadParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct FindUserParams {
+pub(super) struct FindUserParams {
     /// Start of a username, display name or nickname.
     pub query: String,
     /// Also search this server's members (needed for people you share no DM with).
@@ -144,37 +144,37 @@ pub struct FindUserParams {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Guilds {
+pub(super) struct Guilds {
     pub guilds: Vec<discord::Guild>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Channels {
+pub(super) struct Channels {
     pub channels: Vec<discord::Channel>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Dms {
+pub(super) struct Dms {
     pub dms: Vec<discord::Dm>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Messages {
+pub(super) struct Messages {
     pub messages: Vec<discord::Message>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Threads {
+pub(super) struct Threads {
     pub threads: Vec<discord::Thread>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct UnreadChannels {
+pub(super) struct UnreadChannels {
     /// Channels and DMs with unread messages, ones with mentions first.
     pub unread: Vec<Unread>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Users {
+pub(super) struct Users {
     pub users: Vec<FoundUser>,
 }

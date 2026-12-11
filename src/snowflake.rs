@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
 /// The snowflake for the current instant.
-pub fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -15,13 +15,17 @@ pub fn now() -> u64 {
     from_unix_ms(i64::try_from(unix_ms).unwrap_or(i64::MAX))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0:?} is not a date (YYYY-MM-DD or RFC 3339 UTC) or message ID")]
+pub(crate) struct InvalidTime(String);
+
 /// Parses a message ID, or a UTC date (`YYYY-MM-DD` or RFC 3339 like
 /// `2026-11-06T13:15:33Z`) into the snowflake of that instant.
-pub fn parse(input: &str) -> Result<String, String> {
+pub(crate) fn parse(input: &str) -> Result<u64, InvalidTime> {
+    let invalid = || InvalidTime(input.to_owned());
     if input.len() > 15 && input.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(input.to_owned());
+        return input.parse().ok().ok_or_else(invalid);
     }
-    let invalid = || format!("{input:?} is not a date (YYYY-MM-DD or RFC 3339 UTC) or message ID");
     let field = |range: std::ops::Range<usize>| {
         input
             .get(range)
@@ -35,7 +39,7 @@ pub fn parse(input: &str) -> Result<String, String> {
         (0, 0, 0)
     };
     let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
-    Ok(from_unix_ms(seconds * 1_000).to_string())
+    Ok(from_unix_ms(seconds * 1_000))
 }
 
 fn from_unix_ms(unix_ms: i64) -> u64 {
@@ -61,10 +65,13 @@ mod tests {
     #[test]
     fn parses_dates_and_ids() {
         // Message 1568252501185003622 was sent at 2026-11-06T13:15:33.005Z.
-        let at: u64 = parse("2026-11-06T13:15:33Z").unwrap().parse().unwrap();
+        let at = parse("2026-11-06T13:15:33Z").unwrap();
         assert_eq!((at >> 22) + 5, 1_568_252_501_185_003_622_u64 >> 22);
-        assert_eq!(parse("2015-01-01").unwrap(), "0");
-        assert_eq!(parse("1568252501185003622").unwrap(), "1568252501185003622");
-        assert!(parse("yesterday").is_err());
+        assert_eq!(parse("2015-01-01").unwrap(), 0);
+        assert_eq!(
+            parse("1568252501185003622").unwrap(),
+            1_568_252_501_185_003_622
+        );
+        parse("yesterday").unwrap_err();
     }
 }

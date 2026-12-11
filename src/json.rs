@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-pub trait ValueExt {
+pub(crate) trait ValueExt {
     /// The string value, or `""`.
     fn string(&self) -> String;
     /// The string value, if this is a string.
@@ -24,7 +24,7 @@ impl ValueExt for Value {
     }
 
     fn items(&self) -> std::slice::Iter<'_, Value> {
-        self.as_array().map(|a| a.iter()).unwrap_or_default()
+        self.as_array().map_or_default(|a| a.iter())
     }
 
     fn snowflake(&self) -> u64 {

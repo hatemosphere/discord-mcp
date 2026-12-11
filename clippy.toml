@@ -1,0 +1,7 @@
+# Unpublished binary: lint the shape of pub fns too.
+avoid-breaking-exported-api = false
+allow-unwrap-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+max-fn-params-bools = 1

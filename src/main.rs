@@ -35,6 +35,11 @@ The token is kept in the OS keychain. DISCORD_TOKEN overrides it.
 Logs go to stderr; set RUST_LOG (e.g. discord_mcp=info) for more.";
 
 #[tokio::main]
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the CLI commands report to the terminal"
+)]
 async fn main() -> Result<()> {
     // stdout carries MCP JSON-RPC, so logs must go to stderr.
     tracing_subscriber::fmt()
@@ -49,7 +54,7 @@ async fn main() -> Result<()> {
 
     match args.as_slice() {
         [] => {
-            gateway::spawn(discord.clone());
+            gateway::spawn(Arc::clone(&discord));
             DiscordServer::new(discord)
                 .serve(stdio())
                 .await?

@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::json::ValueExt;
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct User {
+pub(crate) struct User {
     pub id: String,
     pub username: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,7 +28,7 @@ impl From<&Value> for User {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Guild {
+pub(crate) struct Guild {
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -46,7 +46,7 @@ impl From<&Value> for Guild {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Channel {
+pub(crate) struct Channel {
     pub id: String,
     pub name: String,
     pub kind: &'static str,
@@ -76,7 +76,7 @@ const CATEGORY: u64 = 4;
 /// Guild channels in the client's sidebar order: uncategorized channels, then
 /// each category followed by its channels, text before voice. With `query`,
 /// keeps channels whose name contains it and the categories around them.
-pub fn sidebar_order(channels: &[Value], query: Option<&str>) -> Vec<Channel> {
+pub(super) fn sidebar_order(channels: &[Value], query: Option<&str>) -> Vec<Channel> {
     let is_category = |c: &Value| c["type"] == CATEGORY;
     let sort_key = |c: &&Value| {
         let voice = matches!(c["type"].as_u64(), Some(2 | 13));
@@ -143,7 +143,7 @@ const fn channel_kind(channel_type: u64) -> &'static str {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Dm {
+pub(crate) struct Dm {
     pub id: String,
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,7 +169,7 @@ impl From<&Value> for Dm {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Message {
+pub(crate) struct Message {
     pub id: String,
     pub channel_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -259,7 +259,8 @@ fn readable_content(message: &Value) -> String {
         if !text.is_empty() {
             text.push(' ');
         }
-        let _ = write!(text, "[sticker: {}]", sticker["name"].string());
+        write!(text, "[sticker: {}]", sticker["name"].string())
+            .expect("writing to a String can't fail");
     }
     text
 }
@@ -273,7 +274,7 @@ fn embed_summary(embed: &Value) -> Option<String> {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Thread {
+pub(crate) struct Thread {
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -289,7 +290,7 @@ pub struct Thread {
 impl Thread {
     /// `first_messages` comes with forum searches; a post's first message
     /// lives in the thread's own channel.
-    pub fn new(thread: &Value, first_messages: &Value) -> Self {
+    pub(crate) fn new(thread: &Value, first_messages: &Value) -> Self {
         let id = thread["id"].string();
         let first_message = first_messages
             .items()
@@ -307,16 +308,18 @@ impl Thread {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct SearchResult {
+pub(crate) struct SearchResult {
     pub total_results: u64,
     pub messages: Vec<Message>,
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        Some((cut, _)) => format!("{}...", &text[..cut]),
-        None => text.to_owned(),
+    if text.chars().nth(max_chars).is_none() {
+        return text.to_owned();
     }
+    let mut cut: String = text.chars().take(max_chars).collect();
+    cut.push_str("...");
+    cut
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ base64 = "0.23.1"
 flate2 = "1.1.11"
 keyring = "4.2.0"
 qrcode = "0.14.1"
-rmcp = { version = "3.9", features = ["server", "transport-io", "macros", "elicitation"] }
+rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io", "macros", "elicitation"] }
 rsa = { version = "0.9.10", features = ["getrandom"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -31,7 +31,18 @@ wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "917d2581d676
 
 [lints.rust]
 unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+non_ascii_idents = "deny"
+let_underscore_drop = "warn"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+ambiguous_negative_literals = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
 
+# Baseline: https://github.com/hatemosphere/rust-rules
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Docs are for readers of this binary crate, not a public API.
@@ -40,6 +51,42 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 # Tool handlers are long because their schemas and descriptions live inline.
 too_many_lines = "allow"
+# Nearly every hit is serde_json::Value["key"], which yields Null instead of
+# panicking; the few real slices take bounds from find()/char_indices().
+indexing_slicing = "allow"
+
+unwrap_used = "deny"
+string_slice = "deny"
+missing_assert_message = "deny"
+assertions_on_result_states = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+map_err_ignore = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+clone_on_ref_ptr = "deny"
+deref_by_slicing = "deny"
+empty_drop = "deny"
+empty_enum_variants_with_brackets = "deny"
+empty_structs_with_brackets = "deny"
+fn_to_numeric_cast_any = "deny"
+redundant_type_annotations = "deny"
+renamed_function_params = "deny"
+string_add = "deny"
+unneeded_field_pattern = "deny"
+unnecessary_rest_pattern = "deny"
+redundant_clone = "warn"
+needless_collect = "warn"
+wildcard_dependencies = "deny"
+
+[lints.cargo]
+unused_dependencies = "deny"
 
 [profile.release]
 lto = "thin"

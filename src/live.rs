@@ -25,7 +25,7 @@ const BLOCKED: u64 = 2;
 /// Message type of a user leaving a group DM.
 const RECIPIENT_REMOVE: u64 = 2;
 
-pub struct Live {
+pub(crate) struct Live {
     state: Mutex<State>,
     ready: watch::Sender<bool>,
     commands: mpsc::UnboundedSender<Value>,
@@ -89,7 +89,7 @@ impl Mute {
     fn from_json(settings: &Value) -> Option<Self> {
         let end = settings["mute_config"]["end_time"]
             .as_str()
-            .and_then(|end| snowflake::parse(end).ok()?.parse().ok());
+            .and_then(|end| snowflake::parse(end).ok());
         (settings["muted"] == true).then_some(Self(end))
     }
 
@@ -110,7 +110,7 @@ struct KnownUser {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct Unread {
+pub(crate) struct Unread {
     pub channel_id: String,
     pub name: String,
     /// Server name; absent for DMs.
@@ -125,7 +125,7 @@ pub struct Unread {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct FoundUser {
+pub(crate) struct FoundUser {
     pub id: String,
     pub username: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,7 +136,7 @@ pub struct FoundUser {
 }
 
 impl Live {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         Self {
             state: Mutex::default(),
@@ -152,17 +152,17 @@ impl Live {
     }
 
     /// The session ended (logout, other account, disconnect): forget it all.
-    pub fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.ready.send_replace(false);
         *self.state() = State::default();
     }
 
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         *self.ready.borrow()
     }
 
     /// Waits until the gateway's READY has been processed.
-    pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
+    pub(crate) async fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let mut ready = self.ready.subscribe();
         match tokio::time::timeout(timeout, ready.wait_for(|r| *r)).await {
             Ok(Ok(_)) => Ok(()),
@@ -171,7 +171,7 @@ impl Live {
     }
 
     /// Applies a gateway dispatch event.
-    pub fn handle(&self, event: &str, data: &Value) {
+    pub(crate) fn handle(&self, event: &str, data: &Value) {
         match event {
             "READY" => {
                 *self.state() = State::from_ready(data);
@@ -261,7 +261,8 @@ impl Live {
                     .as_str()
                     .and_then(|nonce| self.member_requests().remove(nonce));
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(data.clone());
+                    // Fails only if the search already timed out.
+                    drop(waiter.send(data.clone()));
                 }
             }
             _ => {}
@@ -271,7 +272,7 @@ impl Live {
     /// Channels with messages after the last acknowledged one, those with
     /// mentions first, then most recent. Muted ones only if `include_muted`
     /// or they mention the user.
-    pub fn unread(&self, include_muted: bool) -> Vec<Unread> {
+    pub(crate) fn unread(&self, include_muted: bool) -> Vec<Unread> {
         let state = self.state();
         let now = snowflake::now();
         let mut unread: Vec<(u64, Unread)> = state
@@ -304,19 +305,18 @@ impl Live {
     }
 
     /// Replaces `<@&role>` and `<#channel>` mentions with names it knows.
-    pub fn resolve_mentions(&self, text: &str) -> String {
+    pub(crate) fn resolve_mentions(&self, text: &str) -> String {
         let state = self.state();
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
-        while let Some(start) = rest.find('<') {
-            out.push_str(&rest[..start]);
-            rest = &rest[start..];
-            if let Some((name, tag_len)) = state.mention_name(rest) {
+        while let Some((before, after)) = rest.split_once('<') {
+            out.push_str(before);
+            if let Some((name, after_tag)) = state.mention_name(after) {
                 out.push_str(&name);
-                rest = &rest[tag_len..];
+                rest = after_tag;
             } else {
                 out.push('<');
-                rest = &rest[1..];
+                rest = after;
             }
         }
         out.push_str(rest);
@@ -324,13 +324,13 @@ impl Live {
     }
 
     /// The guild of a known server channel or thread.
-    pub fn guild_of(&self, channel_id: &str) -> Option<String> {
+    pub(crate) fn guild_of(&self, channel_id: &str) -> Option<String> {
         self.state().channels.get(channel_id)?.guild_id.clone()
     }
 
     /// Users whose username or display name contains `query`: friends, DM
     /// partners and authors seen since connecting.
-    pub fn find_known_users(&self, query: &str) -> Vec<FoundUser> {
+    pub(crate) fn find_known_users(&self, query: &str) -> Vec<FoundUser> {
         let query = query.to_lowercase();
         let contains = |name: &str| name.to_lowercase().contains(&query);
         self.state()
@@ -351,7 +351,11 @@ impl Live {
     /// Members of a guild whose username or nickname starts with `query`,
     /// asked over the gateway as the client's member search does (the REST
     /// equivalent is closed to user accounts).
-    pub async fn query_members(&self, guild_id: &str, query: &str) -> Result<Vec<FoundUser>> {
+    pub(crate) async fn query_members(
+        &self,
+        guild_id: &str,
+        query: &str,
+    ) -> Result<Vec<FoundUser>> {
         let nonce = format!("{:x}", OsRng.next_u64());
         let (reply_tx, reply_rx) = oneshot::channel();
         self.member_requests().insert(nonce.clone(), reply_tx);
@@ -598,14 +602,14 @@ impl State {
         }
     }
 
-    /// If `text` starts with a `<@&role>` or `<#channel>` tag naming
-    /// something known, its readable name and the tag's length.
-    fn mention_name(&self, text: &str) -> Option<(String, usize)> {
+    /// If `text` (what follows a `<`) starts a `<@&role>` or `<#channel>`
+    /// tag naming something known, its readable name and the text after it.
+    fn mention_name<'t>(&self, text: &'t str) -> Option<(String, &'t str)> {
         let (rest, is_role) = text
-            .strip_prefix("<@&")
+            .strip_prefix("@&")
             .map(|rest| (rest, true))
-            .or_else(|| text.strip_prefix("<#").map(|rest| (rest, false)))?;
-        let (id, _) = rest.split_once('>')?;
+            .or_else(|| text.strip_prefix('#').map(|rest| (rest, false)))?;
+        let (id, after) = rest.split_once('>')?;
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -614,8 +618,7 @@ impl State {
         } else {
             self.channels.get(id)?.name.clone()
         };
-        let tag_len = text.len() - rest.len() + id.len() + 1;
-        Some((name, tag_len))
+        Some((name, after))
     }
 }
 

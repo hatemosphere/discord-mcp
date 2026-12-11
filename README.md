@@ -116,6 +116,9 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check advisories bans sources
 ```
 
+Lints follow the [rust-rules](https://github.com/hatemosphere/rust-rules) baseline (`[lints]` in
+`Cargo.toml`, `clippy.toml`, `rustfmt.toml`).
+
 `wreq`, `wreq-util` and `btls` are pinned to git commits because Chrome 152+ TLS support isn't on
 crates.io yet. To move to a newer Chrome, bump those revisions and the profile, user agent and
 `sec-ch-ua` values in `src/browser.rs`.

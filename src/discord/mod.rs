@@ -13,7 +13,7 @@ use wreq::{
     header::{HeaderMap, HeaderValue, RETRY_AFTER},
 };
 
-pub use self::model::{Channel, Dm, Guild, Message, SearchResult, Thread, User};
+pub(crate) use self::model::{Channel, Dm, Guild, Message, SearchResult, Thread, User};
 use crate::{
     browser::{self, Identity},
     json::ValueExt,
@@ -31,7 +31,7 @@ const MAX_ATTEMPTS: u32 = 4;
 const RETRIED_SERVER_ERRORS: [u16; 7] = [502, 503, 504, 507, 522, 523, 524];
 
 #[derive(Debug, thiserror::Error)]
-pub enum AuthError {
+pub(crate) enum AuthError {
     #[error("not logged in to Discord")]
     NotLoggedIn,
     /// Expired, revoked, or invalidated by a password change.
@@ -40,16 +40,16 @@ pub enum AuthError {
 }
 
 /// Whether `error` means the user has to log in (again).
-pub fn is_auth_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_auth_error(error: &anyhow::Error) -> bool {
     error.is::<AuthError>()
 }
 
 /// Query string parameters; `None` values are left out.
 #[derive(Default)]
-pub struct Query(Vec<(&'static str, String)>);
+pub(crate) struct Query(Vec<(&'static str, String)>);
 
 impl Query {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -58,13 +58,13 @@ impl Query {
         clippy::needless_pass_by_value,
         reason = "lets callers pass literals and owned strings alike"
     )]
-    pub fn set(mut self, key: &'static str, value: impl ToString) -> Self {
+    pub(crate) fn set(mut self, key: &'static str, value: impl ToString) -> Self {
         self.0.push((key, value.to_string()));
         self
     }
 
     #[must_use]
-    pub fn set_opt(self, key: &'static str, value: Option<impl ToString>) -> Self {
+    pub(crate) fn set_opt(self, key: &'static str, value: Option<impl ToString>) -> Self {
         match value {
             Some(value) => self.set(key, value),
             None => self,
@@ -72,7 +72,7 @@ impl Query {
     }
 }
 
-pub struct Discord {
+pub(crate) struct Discord {
     http: wreq::Client,
     token: watch::Sender<Option<String>>,
     /// Whether the gateway should be connected: set by any API call,
@@ -83,7 +83,7 @@ pub struct Discord {
 }
 
 impl Discord {
-    pub fn new(token: Option<String>) -> Result<Self> {
+    pub(crate) fn new(token: Option<String>) -> Result<Self> {
         Ok(Self {
             http: browser::client()?,
             token: watch::Sender::new(token),
@@ -95,21 +95,21 @@ impl Discord {
 
     // ---- session state ----
 
-    pub fn set_token(&self, token: Option<String>) {
+    pub(crate) fn set_token(&self, token: Option<String>) {
         self.token.send_replace(token);
     }
 
-    pub fn has_token(&self) -> bool {
+    pub(crate) fn has_token(&self) -> bool {
         self.token.borrow().is_some()
     }
 
-    pub fn subscribe_token(&self) -> watch::Receiver<Option<String>> {
+    pub(crate) fn subscribe_token(&self) -> watch::Receiver<Option<String>> {
         self.token.subscribe()
     }
 
     /// Drops a token Discord rejected, unless it was already replaced, so the
     /// next tool call asks the user to log in again.
-    pub fn forget_token(&self, rejected: &str) {
+    pub(crate) fn forget_token(&self, rejected: &str) {
         let forgot = self.token.send_if_modified(|current| {
             let is_rejected = current.as_deref() == Some(rejected);
             if is_rejected {
@@ -126,12 +126,12 @@ impl Discord {
         }
     }
 
-    pub fn set_online(&self, online: bool) {
+    pub(crate) fn set_online(&self, online: bool) {
         self.online
             .send_if_modified(|current| std::mem::replace(current, online) != online);
     }
 
-    pub fn subscribe_online(&self) -> watch::Receiver<bool> {
+    pub(crate) fn subscribe_online(&self) -> watch::Receiver<bool> {
         self.online.subscribe()
     }
 
@@ -145,16 +145,16 @@ impl Discord {
             .await
     }
 
-    pub async fn gateway_properties(&self) -> &Value {
+    pub(crate) async fn gateway_properties(&self) -> &Value {
         self.identity().await.gateway_properties()
     }
 
-    pub async fn time_spent_session(&self) -> &Value {
+    pub(crate) async fn time_spent_session(&self) -> &Value {
         self.identity().await.time_spent_session()
     }
 
     /// Opens a websocket the way Chrome does from the web app.
-    pub async fn websocket(&self, url: &str) -> Result<wreq::ws::WebSocket> {
+    pub(crate) async fn websocket(&self, url: &str) -> Result<wreq::ws::WebSocket> {
         self.identity().await;
         let (headers, order) = browser::websocket_headers();
         let response = self
@@ -269,7 +269,7 @@ impl Discord {
 
     // ---- login ----
 
-    pub async fn exchange_remote_auth_ticket(
+    pub(crate) async fn exchange_remote_auth_ticket(
         &self,
         fingerprint: &str,
         ticket: &str,
@@ -292,7 +292,7 @@ impl Discord {
     }
 
     /// Checks a token without storing it.
-    pub async fn whoami_with(&self, token: &str) -> Result<User> {
+    pub(crate) async fn whoami_with(&self, token: &str) -> Result<User> {
         let headers = self.identity().await.api_headers(Some(token), APP_REFERER);
         let user = self
             .send(Method::GET, "/users/@me", &Query::new(), None, headers)
@@ -302,29 +302,33 @@ impl Discord {
 
     // ---- reading ----
 
-    pub async fn whoami(&self) -> Result<User> {
+    pub(crate) async fn whoami(&self) -> Result<User> {
         let user = self.get("/users/@me", &Query::new()).await?;
         Ok(User::from(&user))
     }
 
-    pub async fn guilds(&self) -> Result<Vec<Guild>> {
+    pub(crate) async fn guilds(&self) -> Result<Vec<Guild>> {
         let guilds = self.get("/users/@me/guilds", &Query::new()).await?;
         Ok(guilds.items().map(Guild::from).collect())
     }
 
     /// See [`model::sidebar_order`].
-    pub async fn channels(&self, guild_id: &str, query: Option<&str>) -> Result<Vec<Channel>> {
+    pub(crate) async fn channels(
+        &self,
+        guild_id: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<Channel>> {
         let channels = self
             .get(&format!("/guilds/{guild_id}/channels"), &Query::new())
             .await?;
         Ok(model::sidebar_order(
-            channels.as_array().map(Vec::as_slice).unwrap_or_default(),
+            channels.as_array().map_or_default(Vec::as_slice),
             query,
         ))
     }
 
     /// DMs and group DMs, most recently active first.
-    pub async fn dms(&self, limit: usize) -> Result<Vec<Dm>> {
+    pub(crate) async fn dms(&self, limit: usize) -> Result<Vec<Dm>> {
         let channels = self.get("/users/@me/channels", &Query::new()).await?;
         let mut channels: Vec<&Value> = channels.items().collect();
         channels.sort_by_key(|c| std::cmp::Reverse(c["last_message_id"].snowflake()));
@@ -332,7 +336,7 @@ impl Discord {
     }
 
     /// Messages oldest first (Discord returns newest first).
-    pub async fn messages(&self, channel_id: &str, query: &Query) -> Result<Vec<Message>> {
+    pub(crate) async fn messages(&self, channel_id: &str, query: &Query) -> Result<Vec<Message>> {
         let messages = self
             .get(&format!("/channels/{channel_id}/messages"), query)
             .await?;
@@ -340,7 +344,7 @@ impl Discord {
     }
 
     /// Searches a guild, or a single DM/channel when `guild_id` is `None`.
-    pub async fn search(
+    pub(crate) async fn search(
         &self,
         guild_id: Option<&str>,
         channel_id: Option<&str>,
@@ -365,7 +369,7 @@ impl Discord {
     }
 
     /// The guild of a channel, or `None` for a DM.
-    pub async fn guild_of(&self, channel_id: &str) -> Result<Option<String>> {
+    pub(crate) async fn guild_of(&self, channel_id: &str) -> Result<Option<String>> {
         if let Some(guild_id) = self.live.guild_of(channel_id) {
             return Ok(Some(guild_id));
         }
@@ -375,7 +379,7 @@ impl Discord {
         Ok(channel["guild_id"].opt_string())
     }
 
-    pub async fn pins(&self, channel_id: &str) -> Result<Vec<Message>> {
+    pub(crate) async fn pins(&self, channel_id: &str) -> Result<Vec<Message>> {
         let pins = self
             .get(
                 &format!("/channels/{channel_id}/messages/pins"),
@@ -389,13 +393,13 @@ impl Discord {
     }
 
     /// Messages that mentioned the user in the last 7 days, newest first.
-    pub async fn recent_mentions(&self, query: &Query) -> Result<Vec<Message>> {
+    pub(crate) async fn recent_mentions(&self, query: &Query) -> Result<Vec<Message>> {
         let messages = self.get("/users/@me/mentions", query).await?;
         Ok(messages.items().map(Message::from).collect())
     }
 
     /// Threads or forum posts of a channel.
-    pub async fn threads(&self, channel_id: &str, query: &Query) -> Result<Vec<Thread>> {
+    pub(crate) async fn threads(&self, channel_id: &str, query: &Query) -> Result<Vec<Thread>> {
         let result = self
             .get(&format!("/channels/{channel_id}/threads/search"), query)
             .await?;
@@ -411,7 +415,7 @@ impl Discord {
 
     // ---- writing ----
 
-    pub async fn send_message(
+    pub(crate) async fn send_message(
         &self,
         channel_id: &str,
         content: &str,
@@ -485,7 +489,7 @@ impl Discord {
         Ok(attachments)
     }
 
-    pub async fn edit_message(
+    pub(crate) async fn edit_message(
         &self,
         channel_id: &str,
         message_id: &str,
@@ -502,7 +506,7 @@ impl Discord {
         Ok(Message::from(&message))
     }
 
-    pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
+    pub(crate) async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
         self.call(
             Method::DELETE,
             &format!("/channels/{channel_id}/messages/{message_id}"),
@@ -515,7 +519,7 @@ impl Discord {
 
     /// `emoji` is a Unicode emoji or a custom one as `name:id` (`<:name:id>`
     /// is accepted too).
-    pub async fn add_reaction(
+    pub(crate) async fn add_reaction(
         &self,
         channel_id: &str,
         message_id: &str,
@@ -546,7 +550,7 @@ fn api_error(status: StatusCode, path: &str, value: &Value, body: &[u8]) -> Stri
         None => text.extend(String::from_utf8_lossy(body).chars().take(300)),
     }
     if let Some(code) = value["code"].as_u64() {
-        let _ = write!(text, " (code {code})");
+        write!(text, " (code {code})").expect("writing to a String can't fail");
     }
     let mut fields = Vec::new();
     field_errors(&value["errors"], "", &mut fields);

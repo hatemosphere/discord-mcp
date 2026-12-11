@@ -30,24 +30,24 @@ const QOS_VERSION: u64 = 31;
 const TIME_SPENT_INTERVAL: Duration = Duration::from_mins(30);
 
 mod op {
-    pub const DISPATCH: u64 = 0;
-    pub const HEARTBEAT: u64 = 1;
-    pub const IDENTIFY: u64 = 2;
-    pub const RESUME: u64 = 6;
-    pub const RECONNECT: u64 = 7;
-    pub const INVALID_SESSION: u64 = 9;
-    pub const HELLO: u64 = 10;
-    pub const HEARTBEAT_ACK: u64 = 11;
-    pub const QOS_HEARTBEAT: u64 = 40;
-    pub const UPDATE_TIME_SPENT_SESSION_ID: u64 = 41;
+    pub(super) const DISPATCH: u64 = 0;
+    pub(super) const HEARTBEAT: u64 = 1;
+    pub(super) const IDENTIFY: u64 = 2;
+    pub(super) const RESUME: u64 = 6;
+    pub(super) const RECONNECT: u64 = 7;
+    pub(super) const INVALID_SESSION: u64 = 9;
+    pub(super) const HELLO: u64 = 10;
+    pub(super) const HEARTBEAT_ACK: u64 = 11;
+    pub(super) const QOS_HEARTBEAT: u64 = 40;
+    pub(super) const UPDATE_TIME_SPENT_SESSION_ID: u64 = 41;
 }
 
 mod close {
-    pub const NOT_AUTHENTICATED: u16 = 4003;
-    pub const AUTHENTICATION_FAILED: u16 = 4004;
-    pub const INVALID_SEQ: u16 = 4007;
-    pub const SESSION_TIMED_OUT: u16 = 4009;
-    pub const TOO_MANY_SESSIONS: u16 = 4015;
+    pub(super) const NOT_AUTHENTICATED: u16 = 4003;
+    pub(super) const AUTHENTICATION_FAILED: u16 = 4004;
+    pub(super) const INVALID_SEQ: u16 = 4007;
+    pub(super) const SESSION_TIMED_OUT: u16 = 4009;
+    pub(super) const TOO_MANY_SESSIONS: u16 = 4015;
 }
 
 /// What lets a closed connection be resumed.
@@ -81,7 +81,7 @@ enum End {
 #[error("gateway closed with code {0}")]
 struct Closed(u16);
 
-pub fn spawn(discord: Arc<Discord>) {
+pub(crate) fn spawn(discord: Arc<Discord>) {
     tokio::spawn(run(discord));
 }
 
@@ -316,7 +316,8 @@ impl Connection<'_> {
             code: CloseCode::from(1000),
             reason: "".into(),
         };
-        let _ = self.ws.send(Message::close(normal)).await;
+        // Best effort: the socket is being abandoned either way.
+        drop(self.ws.send(Message::close(normal)).await);
         End::Stopped
     }
 

@@ -10,6 +10,8 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "transitive via keyring; no maintained alternative yet" },
     { id = "RUSTSEC-2026-0371", reason = "transitive via keyring; no maintained alternative yet" },
     { id = "RUSTSEC-2026-0372", reason = "transitive via keyring; no maintained alternative yet" },
+    # Unmaintained, no vulnerability; rmcp's server/elicitation schemas need it.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via rmcp/schemars; no alternative in rmcp" },
 ]
 
 [bans]

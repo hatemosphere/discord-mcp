@@ -16,7 +16,7 @@ use tokio::{
 use crate::{discord::Discord, remote_auth, token};
 
 /// Validates the token, persists it, and makes it live. Returns the username.
-pub async fn finish(discord: &Discord, token: String) -> Result<String> {
+pub(crate) async fn finish(discord: &Discord, token: String) -> Result<String> {
     let user = discord
         .whoami_with(&token)
         .await
@@ -28,7 +28,8 @@ pub async fn finish(discord: &Discord, token: String) -> Result<String> {
     Ok(user.username)
 }
 
-pub async fn terminal(discord: &Discord) -> Result<String> {
+#[expect(clippy::print_stderr, reason = "the CLI login prints its QR code")]
+pub(crate) async fn terminal(discord: &Discord) -> Result<String> {
     let token = remote_auth::login(discord, |step| match step {
         remote_auth::Step::Code(link) => {
             let qr = QrCode::new(&link).expect("short URL fits in a QR code");
@@ -50,7 +51,7 @@ pub async fn terminal(discord: &Discord) -> Result<String> {
 }
 
 #[derive(Clone, Debug)]
-pub enum Status {
+pub(crate) enum Status {
     Starting,
     Code(String),
     Scanned(String),
@@ -59,18 +60,18 @@ pub enum Status {
 }
 
 impl Status {
-    pub const fn is_final(&self) -> bool {
+    pub(crate) const fn is_final(&self) -> bool {
         matches!(self, Self::Done(_) | Self::Failed(_))
     }
 }
 
-pub struct Session {
+pub(crate) struct Session {
     pub url: String,
     status: watch::Receiver<Status>,
 }
 
 impl Session {
-    pub async fn start(discord: Arc<Discord>) -> Result<Self> {
+    pub(crate) async fn start(discord: Arc<Discord>) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/", listener.local_addr()?);
         let (tx, rx) = watch::channel(Status::Starting);
@@ -96,14 +97,15 @@ impl Session {
         Ok(Self { url, status: rx })
     }
 
-    pub fn status(&self) -> Status {
+    pub(crate) fn status(&self) -> Status {
         self.status.borrow().clone()
     }
 
     /// Waits until the login succeeds or fails, or `timeout` passes.
-    pub async fn wait(&self, timeout: Duration) -> Status {
+    pub(crate) async fn wait(&self, timeout: Duration) -> Status {
         let mut rx = self.status.clone();
-        let _ = tokio::time::timeout(timeout, rx.wait_for(Status::is_final)).await;
+        // On timeout the caller gets the current status instead.
+        drop(tokio::time::timeout(timeout, rx.wait_for(Status::is_final)).await);
         self.status()
     }
 }
@@ -113,7 +115,8 @@ impl Session {
 async fn serve_page(listener: TcpListener, status: watch::Receiver<Status>) {
     let mut done = status.clone();
     let shutdown = async {
-        let _ = done.wait_for(Status::is_final).await;
+        // An error means the login task is gone, which also ends the session.
+        drop(done.wait_for(Status::is_final).await);
         tokio::time::sleep(Duration::from_secs(60)).await;
     };
     tokio::pin!(shutdown);
@@ -125,12 +128,13 @@ async fn serve_page(listener: TcpListener, status: watch::Receiver<Status>) {
                 let body = page(&status.borrow());
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
-                    let _ = sock.read(&mut buf).await;
+                    // A browser's GET; its content doesn't matter.
+                    drop(sock.read(&mut buf).await);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = sock.write_all(resp.as_bytes()).await;
+                    drop(sock.write_all(resp.as_bytes()).await);
                 });
             }
         }
@@ -143,7 +147,7 @@ fn page(status: &Status) -> String {
         Status::Code(link) => {
             let svg = QrCode::new(link)
                 .expect("short URL fits in a QR code")
-                .render::<svg::Color>()
+                .render::<svg::Color<'_>>()
                 .min_dimensions(280, 280)
                 .build();
             (
