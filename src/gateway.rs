@@ -24,7 +24,8 @@ const QUERY: &str = "/?encoding=json&v=9&compress=zlib-stream";
 /// Capability flags the web client identifies with (as yapfast and
 /// mautrix-discord use them).
 const CAPABILITIES: u64 = 1_734_653;
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_mins(1);
 /// The web client's quality-of-service heartbeat version.
 const QOS_VERSION: u64 = 31;
 const TIME_SPENT_INTERVAL: Duration = Duration::from_mins(30);
@@ -46,6 +47,7 @@ mod close {
     pub(super) const NOT_AUTHENTICATED: u16 = 4003;
     pub(super) const AUTHENTICATION_FAILED: u16 = 4004;
     pub(super) const INVALID_SEQ: u16 = 4007;
+    pub(super) const RATE_LIMITED: u16 = 4008;
     pub(super) const SESSION_TIMED_OUT: u16 = 4009;
     pub(super) const TOO_MANY_SESSIONS: u16 = 4015;
 }
@@ -67,10 +69,11 @@ struct Wants {
 enum End {
     /// Connect again after a backoff, resuming if the session allows.
     Reconnect,
-    /// Discord asked to reconnect: do it right away.
+    /// Discord asked to reconnect: do it right away, unless reconnects are
+    /// already piling up.
     ReconnectNow,
     /// Retrying soon won't help: wait the longest backoff.
-    Throttled,
+    Throttled(&'static str),
     /// The token changed or the user went offline: close without backoff.
     Stopped,
     /// Discord rejected the token.
@@ -91,7 +94,7 @@ async fn run(discord: Arc<Discord>) {
         online: discord.subscribe_online(),
     };
     let mut session = Session::default();
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = MIN_BACKOFF;
     loop {
         let token = wants.token.borrow_and_update().clone();
         let Some(token) = token.filter(|_| *wants.online.borrow_and_update()) else {
@@ -107,13 +110,12 @@ async fn run(discord: Arc<Discord>) {
         };
 
         let started = Instant::now();
+        let mut now = false;
         match connect(&discord, token.clone(), &mut session, &mut wants).await {
             Ok(End::Reconnect) => tracing::debug!("gateway reconnecting"),
-            Ok(End::ReconnectNow) => continue,
-            Ok(End::Throttled) => {
-                tracing::warn!(
-                    "too many Discord sessions open; close some clients. Retrying in a minute"
-                );
+            Ok(End::ReconnectNow) => now = true,
+            Ok(End::Throttled(why)) => {
+                tracing::warn!("{why}; reconnecting in a minute");
                 backoff = MAX_BACKOFF;
             }
             Ok(End::Stopped) => {
@@ -130,10 +132,15 @@ async fn run(discord: Arc<Discord>) {
             }
             Err(e) => tracing::warn!("gateway connection failed: {e:#}"),
         }
+        // A connection that lasted resets the backoff; quick failures, even
+        // ones Discord asked for, grow it, so a loop of them can't turn into
+        // a burst of logins.
         if started.elapsed() > MAX_BACKOFF {
-            backoff = Duration::from_secs(1);
+            backoff = MIN_BACKOFF;
         }
-        tokio::time::sleep(backoff.mul_f64(0.5 + jitter())).await;
+        if !(now && backoff == MIN_BACKOFF) {
+            tokio::time::sleep(backoff.mul_f64(0.5 + jitter())).await;
+        }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
@@ -271,8 +278,10 @@ impl Connection<'_> {
                 if payload["d"] != true {
                     *session = Session::default();
                 }
+                // Discord asks for a 1-5s wait; the backoff adds to it when
+                // this keeps happening (e.g. the identify limit).
                 tokio::time::sleep(Duration::from_secs_f64(1.0 + 4.0 * jitter())).await;
-                return Ok(Some(End::ReconnectNow));
+                return Ok(Some(End::Reconnect));
             }
             _ => {}
         }
@@ -354,7 +363,10 @@ fn closed(error: &anyhow::Error, session: &mut Session) -> Option<End> {
             *session = Session::default();
             End::Reconnect
         }
-        close::TOO_MANY_SESSIONS => End::Throttled,
+        close::RATE_LIMITED => End::Throttled("Discord rate limited the gateway"),
+        close::TOO_MANY_SESSIONS => {
+            End::Throttled("too many Discord sessions are open; close some clients")
+        }
         _ => End::Reconnect,
     })
 }

@@ -14,11 +14,16 @@ use base64::{
 use rsa::{Oaep, RsaPrivateKey, pkcs8::EncodePublicKey, rand_core::OsRng};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use wreq::ws::message::Message;
 
 use crate::discord::Discord;
 
 const GATEWAY: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
+/// How long a session may last until HELLO gives the real lifespan.
+const DEFAULT_LIFESPAN: Duration = Duration::from_mins(3);
+/// Allowance past the lifespan for Discord's own close to arrive.
+const LIFESPAN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub(crate) enum Step {
@@ -29,7 +34,9 @@ pub(crate) enum Step {
 }
 
 /// Runs one QR login session to completion and returns the token.
-/// The gateway closes the session after ~2.5 minutes without a scan.
+/// The gateway closes the session after ~2.5 minutes without a scan; if it
+/// goes silent instead, the deadline and heartbeat checks end it, so a new
+/// code can be requested.
 pub(crate) async fn login(discord: &Discord, mut on_step: impl FnMut(Step)) -> Result<String> {
     let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048)).await??;
     let public_key = key.to_public_key().to_public_key_der()?;
@@ -41,12 +48,21 @@ pub(crate) async fn login(discord: &Discord, mut on_step: impl FnMut(Step)) -> R
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(40));
     heartbeat.tick().await;
+    let mut acked = true;
+    let mut deadline = Instant::now() + DEFAULT_LIFESPAN;
     let mut fingerprint = String::new();
 
     loop {
         let msg = tokio::select! {
+            () = tokio::time::sleep_until(deadline) => {
+                bail!("the QR code expired before it was scanned");
+            }
             _ = heartbeat.tick() => {
+                if !acked {
+                    bail!("lost the connection to Discord's remote auth gateway");
+                }
                 ws.send(text(&json!({"op": "heartbeat"}))).await?;
+                acked = false;
                 continue;
             }
             msg = ws.recv() => msg,
@@ -66,12 +82,15 @@ pub(crate) async fn login(discord: &Discord, mut on_step: impl FnMut(Step)) -> R
             "hello" => {
                 if let Some(ms) = msg["heartbeat_interval"].as_u64() {
                     let every = Duration::from_millis(ms.max(1000));
-                    heartbeat =
-                        tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                    heartbeat = tokio::time::interval_at(Instant::now() + every, every);
+                }
+                if let Some(ms) = msg["timeout_ms"].as_u64() {
+                    deadline = Instant::now() + Duration::from_millis(ms) + LIFESPAN_GRACE;
                 }
                 let init = json!({"op": "init", "encoded_public_key": STANDARD.encode(public_key.as_bytes())});
                 ws.send(text(&init)).await?;
             }
+            "heartbeat_ack" => acked = true,
             "nonce_proof" => {
                 let nonce = decrypt(&key, &msg["encrypted_nonce"])?;
                 let proof = json!({"op": "nonce_proof", "nonce": URL_SAFE_NO_PAD.encode(nonce)});

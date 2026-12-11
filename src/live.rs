@@ -24,6 +24,11 @@ const REQUEST_GUILD_MEMBERS: u8 = 8;
 const BLOCKED: u64 = 2;
 /// Message type of a user leaving a group DM.
 const RECIPIENT_REMOVE: u64 = 2;
+/// Message type of a poll's results, which Discord posts as its author.
+const POLL_RESULT: u64 = 46;
+/// Read state flag: the mention count holds no pings.
+/// <https://docs.discord.food/topics/read-state#read-state-flags>
+const IS_MENTION_LOW_IMPORTANCE: u64 = 1 << 2;
 
 pub(crate) struct Live {
     state: Mutex<State>,
@@ -31,7 +36,7 @@ pub(crate) struct Live {
     commands: mpsc::UnboundedSender<Value>,
     /// Drained by the gateway connection while it runs.
     pub command_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
-    member_requests: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    member_requests: Mutex<HashMap<String, oneshot::Sender<MemberReply>>>,
 }
 
 #[derive(Default)]
@@ -45,6 +50,7 @@ struct State {
     /// The user's own roles by guild ID.
     my_roles: HashMap<String, HashSet<String>>,
     blocked: HashSet<String>,
+    ignored: HashSet<String>,
     users: HashMap<String, KnownUser>,
     /// Role ID -> name, across all guilds (snowflakes are globally unique).
     role_names: HashMap<String, String>,
@@ -102,6 +108,26 @@ impl Mute {
 struct ReadState {
     last_acked_id: u64,
     mention_count: u64,
+    /// The count holds only "notify on all messages" hits, not pings.
+    low_importance: bool,
+}
+
+impl ReadState {
+    /// Mentions that pinged the user.
+    const fn pings(self) -> u64 {
+        if self.low_importance {
+            0
+        } else {
+            self.mention_count
+        }
+    }
+}
+
+/// How the gateway answered a member search.
+enum MemberReply {
+    Chunk(Value),
+    /// Retry after this many seconds.
+    RateLimited(f64),
 }
 
 struct KnownUser {
@@ -235,13 +261,12 @@ impl Live {
                     state.my_roles.insert(data["guild_id"].string(), roles);
                 }
             }
-            "RELATIONSHIP_ADD" if data["type"] == BLOCKED => {
-                self.state().blocked.insert(data["id"].string());
-            }
+            "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => self.state().update_relationship(data),
             "RELATIONSHIP_REMOVE" => {
-                self.state()
-                    .blocked
-                    .remove(data["id"].as_str().unwrap_or_default());
+                let mut state = self.state();
+                let id = data["id"].as_str().unwrap_or_default();
+                state.blocked.remove(id);
+                state.ignored.remove(id);
             }
             "MESSAGE_CREATE" => self.state().on_message(data),
             "MESSAGE_ACK" => {
@@ -255,15 +280,17 @@ impl Live {
                 if let Some(mentions) = data["mention_count"].as_u64() {
                     read.mention_count = mentions;
                 }
+                if let Some(flags) = data["flags"].as_u64() {
+                    read.low_importance = flags & IS_MENTION_LOW_IMPORTANCE != 0;
+                }
             }
             "GUILD_MEMBERS_CHUNK" => {
-                let waiter = data["nonce"]
-                    .as_str()
-                    .and_then(|nonce| self.member_requests().remove(nonce));
-                if let Some(waiter) = waiter {
-                    // Fails only if the search already timed out.
-                    drop(waiter.send(data.clone()));
-                }
+                self.reply_to_member_search(&data["nonce"], MemberReply::Chunk(data.clone()));
+            }
+            // Member searches are limited to one per guild every 30s.
+            "RATE_LIMITED" if data["opcode"] == REQUEST_GUILD_MEMBERS => {
+                let wait = data["retry_after"].as_f64().unwrap_or(30.0);
+                self.reply_to_member_search(&data["meta"]["nonce"], MemberReply::RateLimited(wait));
             }
             _ => {}
         }
@@ -281,7 +308,7 @@ impl Live {
             .filter_map(|(id, channel)| {
                 let read = state.read_states.get(id)?;
                 let visible =
-                    include_muted || read.mention_count > 0 || !state.is_muted(id, channel, now);
+                    include_muted || read.pings() > 0 || !state.is_muted(id, channel, now);
                 (channel.last_message_id > read.last_acked_id && visible).then(|| {
                     let unread = Unread {
                         channel_id: id.clone(),
@@ -291,7 +318,7 @@ impl Live {
                             .as_ref()
                             .and_then(|g| state.guild_names.get(g).cloned()),
                         guild_id: channel.guild_id.clone(),
-                        mentions: read.mention_count,
+                        mentions: read.pings(),
                         last_read_message_id: read.last_acked_id.to_string(),
                     };
                     (channel.last_message_id, unread)
@@ -365,9 +392,15 @@ impl Live {
         self.commands
             .send(command)
             .expect("Live holds the receiver");
-        let Ok(Ok(chunk)) = tokio::time::timeout(Duration::from_secs(10), reply_rx).await else {
-            self.member_requests().remove(&nonce);
-            bail!("Discord didn't answer the member search in time");
+        let chunk = match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+            Ok(Ok(MemberReply::Chunk(chunk))) => chunk,
+            Ok(Ok(MemberReply::RateLimited(wait))) => {
+                bail!("Discord limits member searches per server; retry in {wait:.0}s")
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.member_requests().remove(&nonce);
+                bail!("Discord didn't answer the member search in time");
+            }
         };
         Ok(chunk["members"]
             .items()
@@ -380,7 +413,17 @@ impl Live {
             .collect())
     }
 
-    fn member_requests(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Value>>> {
+    fn reply_to_member_search(&self, nonce: &Value, reply: MemberReply) {
+        let waiter = nonce
+            .as_str()
+            .and_then(|nonce| self.member_requests().remove(nonce));
+        if let Some(waiter) = waiter {
+            // Fails only if the search already timed out.
+            drop(waiter.send(reply));
+        }
+    }
+
+    fn member_requests(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<MemberReply>>> {
         self.member_requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -398,9 +441,7 @@ impl State {
         }
         for relationship in ready["relationships"].items() {
             state.add_user(&relationship["user"]);
-            if relationship["type"] == BLOCKED {
-                state.blocked.insert(relationship["id"].string());
-            }
+            state.update_relationship(relationship);
         }
         // merged_members has the user's own member object for each guild,
         // in the order of `guilds`.
@@ -430,6 +471,8 @@ impl State {
                 let read_state = ReadState {
                     last_acked_id: read["last_message_id"].snowflake(),
                     mention_count: read["mention_count"].as_u64().unwrap_or(0),
+                    low_importance: read["flags"].as_u64().unwrap_or(0) & IS_MENTION_LOW_IMPORTANCE
+                        != 0,
                 };
                 state.read_states.insert(read["id"].string(), read_state);
             }
@@ -474,7 +517,7 @@ impl State {
     fn counts_as_mention(&self, message: &Value, channel_id: &str, now: u64) -> bool {
         if message["author"]["id"]
             .as_str()
-            .is_some_and(|author| self.blocked.contains(author))
+            .is_some_and(|author| self.blocked.contains(author) || self.ignored.contains(author))
         {
             return false;
         }
@@ -498,6 +541,17 @@ impl State {
                 my_roles.is_some_and(|mine| mine.contains(r.as_str().unwrap_or_default()))
             });
         mentions_me || everyone || role
+    }
+
+    /// Blocks and ignores from a full or partial relationship.
+    fn update_relationship(&mut self, relationship: &Value) {
+        let id = relationship["id"].string();
+        if let Some(kind) = relationship["type"].as_u64() {
+            toggle(&mut self.blocked, &id, kind == BLOCKED);
+        }
+        if let Some(ignored) = relationship["user_ignored"].as_bool() {
+            toggle(&mut self.ignored, &id, ignored);
+        }
     }
 
     fn add_user(&mut self, user: &Value) {
@@ -591,14 +645,16 @@ impl State {
         let from_me = message["author"]["id"].as_str() == Some(&self.my_id);
         let mention = !from_me && self.counts_as_mention(message, &channel_id, snowflake::now());
         let read = self.read_states.entry(channel_id).or_default();
-        if from_me {
-            // Sending a message acknowledges the channel.
+        // Sending a message acknowledges the channel; a poll of yours ending
+        // doesn't.
+        if from_me && message["type"] != POLL_RESULT {
             *read = ReadState {
                 last_acked_id: message_id,
-                mention_count: 0,
+                ..ReadState::default()
             };
         } else if mention {
             read.mention_count += 1;
+            read.low_importance = false;
         }
     }
 
@@ -619,6 +675,14 @@ impl State {
             self.channels.get(id)?.name.clone()
         };
         Some((name, after))
+    }
+}
+
+fn toggle(set: &mut HashSet<String>, id: &str, on: bool) {
+    if on {
+        set.insert(id.to_owned());
+    } else {
+        set.remove(id);
     }
 }
 
@@ -760,5 +824,89 @@ mod tests {
             &json!({"channel_id": "101", "message_id": "650"}),
         );
         assert_eq!(big(&live), 1);
+    }
+
+    #[test]
+    fn skips_ignored_authors_low_importance_counts_and_own_poll_results() {
+        let live = Live::new();
+        live.handle(
+            "READY",
+            &json!({
+                "user": {"id": "1"},
+                "relationships": [{"id": "3", "type": 1, "user_ignored": true, "user": {"id": "3", "username": "loud"}}],
+                "private_channels": [
+                    {"id": "200", "type": 1, "recipient_ids": ["2"], "last_message_id": "700"},
+                    {"id": "201", "type": 1, "recipient_ids": ["3"], "last_message_id": "400"},
+                ],
+                "read_state": {"entries": [
+                    {"id": "200", "last_message_id": "600", "mention_count": 3, "flags": 4},
+                    {"id": "201", "last_message_id": "400"},
+                ]},
+            }),
+        );
+        let mentions = |id: &str| {
+            live.unread(true)
+                .into_iter()
+                .find(|u| u.channel_id == id)
+                .map(|u| u.mentions)
+        };
+        // Counted only because of "notify on all messages": not pings.
+        assert_eq!(
+            mentions("200"),
+            Some(0),
+            "low-importance count shown as pings"
+        );
+
+        // An ignored user's DM is unread but doesn't count as a mention.
+        live.handle(
+            "MESSAGE_CREATE",
+            &json!({"id": "800", "channel_id": "201", "author": {"id": "3"}}),
+        );
+        assert_eq!(mentions("201"), Some(0), "ignored author counted");
+        live.handle(
+            "RELATIONSHIP_UPDATE",
+            &json!({"id": "3", "user_ignored": false}),
+        );
+        live.handle(
+            "MESSAGE_CREATE",
+            &json!({"id": "801", "channel_id": "201", "author": {"id": "3"}}),
+        );
+        assert_eq!(mentions("201"), Some(1), "unignored author not counted");
+
+        // The results of the user's own poll don't mark the DM read.
+        live.handle(
+            "MESSAGE_CREATE",
+            &json!({"id": "802", "channel_id": "201", "type": 46, "author": {"id": "1"}}),
+        );
+        assert_eq!(
+            mentions("201"),
+            Some(1),
+            "own poll result acked the channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_rate_limited_member_search() {
+        let live = Live::new();
+        let search = live.query_members("10", "bo");
+        let answer = async {
+            let command = live
+                .command_rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .expect("command sent");
+            live.handle(
+                "RATE_LIMITED",
+                &json!({"opcode": 8, "retry_after": 12.5, "meta": {"guild_id": "10", "nonce": command["d"]["nonce"]}}),
+            );
+        };
+        let (result, ()) = tokio::join!(search, answer);
+        let error = result.err().expect("rate-limited search succeeded");
+        assert_eq!(
+            error.to_string(),
+            "Discord limits member searches per server; retry in 12s"
+        );
     }
 }
