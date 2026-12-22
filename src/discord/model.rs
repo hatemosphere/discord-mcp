@@ -274,6 +274,17 @@ fn embed_summary(embed: &Value) -> Option<String> {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub(crate) struct Post {
+    /// The post's thread ID: read it, or reply in it with
+    /// `discord_send_message`.
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub message: Message,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub(crate) struct Thread {
     pub id: String,
     pub name: String,

@@ -75,6 +75,20 @@ pub(super) struct SendParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub(super) struct PostParams {
+    /// Forum or media channel ID.
+    pub channel_id: String,
+    /// Post title, max 100 characters.
+    pub title: String,
+    /// The post's first message, Discord markdown, max 2000 characters. May be empty when sending files.
+    pub content: String,
+    /// Tag names (or IDs) to apply, max 5. Some forums require one; an unknown name gets the list of the forum's tags.
+    pub tags: Option<Vec<String>>,
+    /// Local file paths to attach (max 10).
+    pub files: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub(super) struct EditParams {
     /// Channel, thread, or DM ID.
     pub channel_id: String,

@@ -85,6 +85,7 @@ discord-mcp login --token  # paste a token instead (e.g. when QR login hits a ca
 | `discord_unread` | Channels and DMs with unread messages, mentions first |
 | `discord_find_user` | User IDs by name, among friends, DMs and a server's members |
 | `discord_send_message` | Send or reply as you, optionally with local files attached |
+| `discord_create_post` | Start a titled post in a forum or media channel, with tags and files |
 | `discord_edit_message` | Edit your message |
 | `discord_delete_message` | Delete your message (or others', where you can manage messages) |
 | `discord_add_reaction` | React to a message |

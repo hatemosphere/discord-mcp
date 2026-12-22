@@ -13,7 +13,7 @@ use wreq::{
     header::{HeaderMap, HeaderValue, RETRY_AFTER},
 };
 
-pub(crate) use self::model::{Channel, Dm, Guild, Message, SearchResult, Thread, User};
+pub(crate) use self::model::{Channel, Dm, Guild, Message, Post, SearchResult, Thread, User};
 use crate::{
     browser::{self, Identity},
     json::ValueExt,
@@ -27,6 +27,15 @@ const LOGIN_REFERER: &str = "https://discord.com/login";
 /// Longest rate-limit wait worth sitting through inside a tool call.
 const MAX_RETRY_WAIT_SECS: f64 = 15.0;
 const MAX_ATTEMPTS: u32 = 4;
+/// JSON error code for sending a message where messages can't go.
+const NOT_A_TEXT_CHANNEL: u64 = 50008;
+/// Channel types that only hold posts (threads), not messages.
+const FORUM: u64 = 15;
+const MEDIA: u64 = 16;
+/// Channel flag: a post needs at least one tag.
+const REQUIRE_TAG: u64 = 1 << 4;
+/// The web app's fallback when a forum sets no default.
+const DEFAULT_AUTO_ARCHIVE_MINUTES: u64 = 4320;
 /// Server errors Discord says to retry with a backoff.
 const RETRIED_SERVER_ERRORS: [u16; 7] = [502, 503, 504, 507, 522, 523, 524];
 
@@ -37,6 +46,14 @@ pub(crate) enum AuthError {
     /// Expired, revoked, or invalidated by a password change.
     #[error("Discord rejected the token")]
     Rejected,
+}
+
+/// A request Discord refused, with its JSON error code if it gave one.
+#[derive(Debug, thiserror::Error)]
+#[error("{text}")]
+pub(crate) struct ApiError {
+    code: Option<u64>,
+    text: String,
 }
 
 /// Whether `error` means the user has to log in (again).
@@ -257,7 +274,7 @@ impl Discord {
                     server_errors += 1;
                     f64::from(1 + 2 * server_errors)
                 }
-                status => bail!(api_error(status, path, &value, &bytes)),
+                status => return Err(api_error(status, path, &value, &bytes).into()),
             };
             if wait > MAX_RETRY_WAIT_SECS {
                 bail!("Discord asks to wait {wait:.0}s before retrying {path}");
@@ -439,8 +456,85 @@ impl Discord {
                 &Query::new(),
                 Some(&body),
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                let code = e.downcast_ref::<ApiError>().and_then(|e| e.code);
+                if code == Some(NOT_A_TEXT_CHANNEL) {
+                    e.context("this channel takes no messages; in a forum or media channel, start a post with discord_create_post")
+                } else {
+                    e
+                }
+            })?;
         Ok(Message::from(&message))
+    }
+
+    /// Starts a post in a forum or media channel as the web app's composer
+    /// does: a thread whose first message is the post.
+    pub(crate) async fn create_post(
+        &self,
+        channel_id: &str,
+        title: &str,
+        content: &str,
+        tags: &[String],
+        files: &[String],
+    ) -> Result<Post> {
+        let channel = self
+            .get(&format!("/channels/{channel_id}"), &Query::new())
+            .await?;
+        let name = channel["name"].string();
+        if !matches!(channel["type"].as_u64(), Some(FORUM | MEDIA)) {
+            bail!("#{name} is not a forum or media channel; use discord_send_message there");
+        }
+        let available = &channel["available_tags"];
+        let tag_list = || {
+            let names: Vec<_> = available.items().map(|t| t["name"].string()).collect();
+            if names.is_empty() {
+                "it has no tags".to_owned()
+            } else {
+                format!("its tags: {}", names.join(", "))
+            }
+        };
+        let mut applied = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let wanted = tag.to_lowercase();
+            let found = available.items().find(|t| {
+                t["id"].as_str() == Some(tag) || t["name"].string().to_lowercase() == wanted
+            });
+            match found {
+                Some(found) => applied.push(found),
+                None => bail!("#{name} has no tag {tag:?}; {}", tag_list()),
+            }
+        }
+        if applied.is_empty() && channel["flags"].as_u64().unwrap_or(0) & REQUIRE_TAG != 0 {
+            bail!("#{name} requires at least one tag; {}", tag_list());
+        }
+
+        let mut message = json!({ "content": content });
+        if !files.is_empty() {
+            message["attachments"] = Value::Array(self.upload(channel_id, files).await?);
+        }
+        let body = json!({
+            "name": title,
+            "auto_archive_duration": channel["default_auto_archive_duration"]
+                .as_u64()
+                .unwrap_or(DEFAULT_AUTO_ARCHIVE_MINUTES),
+            "applied_tags": applied.iter().map(|t| &t["id"]).collect::<Vec<_>>(),
+            "message": message,
+        });
+        let thread = self
+            .call(
+                Method::POST,
+                &format!("/channels/{channel_id}/threads"),
+                &Query::new().set("use_nested_fields", true),
+                Some(&body),
+            )
+            .await?;
+        Ok(Post {
+            id: thread["id"].string(),
+            title: thread["name"].string(),
+            tags: applied.iter().map(|t| t["name"].string()).collect(),
+            message: Message::from(&thread["message"]),
+        })
     }
 
     /// Uploads files like the web app: get upload URLs from Discord, PUT each
@@ -538,18 +632,20 @@ impl Discord {
 
 /// Describes a failed request: Discord's message and error code, plus the
 /// per-field reasons of a form error.
-fn api_error(status: StatusCode, path: &str, value: &Value, body: &[u8]) -> String {
+fn api_error(status: StatusCode, path: &str, value: &Value, body: &[u8]) -> ApiError {
+    let code = value["code"].as_u64();
     if let Some(reason) = value["captcha_key"].get(0).and_then(Value::as_str) {
-        return format!(
+        let text = format!(
             "Discord wants a captcha for {path} ({reason}), which this server can't solve; do it in the official client"
         );
+        return ApiError { code, text };
     }
     let mut text = format!("Discord API {} on {path}: ", status.as_u16());
     match value["message"].as_str() {
         Some(message) => text.push_str(message),
         None => text.extend(String::from_utf8_lossy(body).chars().take(300)),
     }
-    if let Some(code) = value["code"].as_u64() {
+    if let Some(code) = code {
         write!(text, " (code {code})").expect("writing to a String can't fail");
     }
     let mut fields = Vec::new();
@@ -558,7 +654,7 @@ fn api_error(status: StatusCode, path: &str, value: &Value, body: &[u8]) -> Stri
         text.push_str(": ");
         text.push_str(&fields.join("; "));
     }
-    text
+    ApiError { code, text }
 }
 
 /// Flattens `{"content": {"_errors": [{"message": ...}]}}` into
@@ -608,7 +704,7 @@ mod tests {
             },
         });
         assert_eq!(
-            api_error(StatusCode::BAD_REQUEST, "/x", &body, b""),
+            api_error(StatusCode::BAD_REQUEST, "/x", &body, b"").to_string(),
             "Discord API 400 on /x: Invalid Form Body (code 50035): content: Too long.; message_reference.message_id: Unknown message"
         );
         assert!(
@@ -618,7 +714,9 @@ mod tests {
                 &json!({"captcha_key": ["captcha-required"]}),
                 b""
             )
-            .contains("captcha-required")
+            .to_string()
+            .contains("captcha-required"),
+            "captcha reason missing"
         );
     }
 }

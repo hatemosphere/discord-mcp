@@ -20,8 +20,8 @@ use tokio::sync::Mutex;
 
 use self::params::{
     ChannelParams, Channels, ChannelsParams, Dms, DmsParams, EditParams, FindUserParams, Guilds,
-    MentionsParams, MessageParams, Messages, ReactParams, ReadParams, SearchParams, SendParams,
-    Threads, ThreadsParams, UnreadChannels, UnreadParams, Users,
+    MentionsParams, MessageParams, Messages, PostParams, ReactParams, ReadParams, SearchParams,
+    SendParams, Threads, ThreadsParams, UnreadChannels, UnreadParams, Users,
 };
 use crate::{
     discord::{self, AuthError, Discord, Query},
@@ -43,6 +43,8 @@ const LOGIN_WAIT: Duration = Duration::from_secs(150);
 /// Discord's message length limit.
 const MAX_MESSAGE_CHARS: usize = 2000;
 const MAX_FILES: usize = 10;
+const MAX_TITLE_CHARS: usize = 100;
+const MAX_TAGS: usize = 5;
 
 type ToolResult<T> = Result<T, String>;
 
@@ -305,7 +307,7 @@ impl DiscordServer {
     }
 
     #[tool(
-        description = "List threads in a channel, or posts in a forum channel, most recently active first, with the start of each forum post. Read a thread with discord_read_messages using its id.",
+        description = "List threads in a channel, or posts in a forum channel, most recently active first, with the start of each forum post. Uses Discord search, so a thread created in the last minute or two may not show yet. Read a thread with discord_read_messages using its id; reply in it with discord_send_message.
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn discord_list_threads(
@@ -370,7 +372,7 @@ impl DiscordServer {
     }
 
     #[tool(
-        description = "Send a message as the user to a channel, thread, or DM, optionally with local files attached. Only send what the user explicitly asked for, and only attach files the user named.",
+        description = "Send a message as the user to a channel, thread, forum post, or DM, optionally with local files attached. Forum and media channels take no messages: start a post there with discord_create_post. Only send what the user explicitly asked for, and only attach files the user named.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -383,22 +385,44 @@ impl DiscordServer {
         Parameters(p): Parameters<SendParams>,
     ) -> ToolResult<Json<discord::Message>> {
         let files = p.files.unwrap_or_default();
-        if files.is_empty() {
-            check_content(&p.content)?;
-        } else if p.content.chars().count() > MAX_MESSAGE_CHARS {
-            return Err(format!(
-                "content must be at most {MAX_MESSAGE_CHARS} characters"
-            ));
-        }
-        if files.len() > MAX_FILES {
-            return Err(format!("at most {MAX_FILES} files per message"));
-        }
+        check_message(&p.content, &files)?;
         let message = self
             .discord
             .send_message(&p.channel_id, &p.content, p.reply_to.as_deref(), &files)
             .await
             .map_err(|e| tool_error(&e))?;
         Ok(Json(message))
+    }
+
+    #[tool(
+        description = "Start a new post (a titled thread) in a forum or media channel as the user, e.g. a bug report in a #report-bugs forum. Reply to an existing post with discord_send_message and the post's ID (discord_list_threads finds posts). Only post what the user explicitly asked for, and only attach files the user named.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn discord_create_post(
+        &self,
+        Parameters(p): Parameters<PostParams>,
+    ) -> ToolResult<Json<discord::Post>> {
+        let title = p.title.trim();
+        if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+            return Err(format!("title must be 1-{MAX_TITLE_CHARS} characters"));
+        }
+        let files = p.files.unwrap_or_default();
+        check_message(&p.content, &files)?;
+        let tags = p.tags.unwrap_or_default();
+        if tags.len() > MAX_TAGS {
+            return Err(format!("at most {MAX_TAGS} tags per post"));
+        }
+        let post = self
+            .discord
+            .create_post(&p.channel_id, title, &p.content, &tags, &files)
+            .await
+            .map_err(|e| tool_error(&e))?;
+        Ok(Json(post))
     }
 
     #[tool(
@@ -576,6 +600,22 @@ fn check_content(content: &str) -> ToolResult<()> {
     let chars = content.chars().count();
     if content.trim().is_empty() || chars > MAX_MESSAGE_CHARS {
         return Err(format!("content must be 1-{MAX_MESSAGE_CHARS} characters"));
+    }
+    Ok(())
+}
+
+/// Content and attachments of a new message: text may be empty only when
+/// files carry the message.
+fn check_message(content: &str, files: &[String]) -> ToolResult<()> {
+    if files.is_empty() {
+        check_content(content)?;
+    } else if content.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(format!(
+            "content must be at most {MAX_MESSAGE_CHARS} characters"
+        ));
+    }
+    if files.len() > MAX_FILES {
+        return Err(format!("at most {MAX_FILES} files per message"));
     }
     Ok(())
 }
