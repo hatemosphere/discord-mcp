@@ -307,7 +307,7 @@ impl DiscordServer {
     }
 
     #[tool(
-        description = "List threads in a channel, or posts in a forum channel, most recently active first, with the start of each forum post. Uses Discord search, so a thread created in the last minute or two may not show yet. Read a thread with discord_read_messages using its id; reply in it with discord_send_message.
+        description = "List threads in a channel, or posts in a forum channel, most recently active first, with the start of each forum post. Uses Discord search, so a thread created in the last minute or two may not show yet. Read a thread with discord_read_messages using its id; reply in it with discord_send_message.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn discord_list_threads(
