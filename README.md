@@ -23,8 +23,11 @@ Written in Rust on the official [rmcp](https://github.com/modelcontextprotocol/r
   Chrome's order, the live client build number, and a real gateway session.
 - **Knows what's unread**: keeps a gateway connection like an open client does, and answers "what
   did I miss" from Discord's own read state and your recent mentions.
-- **Modern MCP**: speaks protocol `2026-07-28` (stateless, multi round-trip requests) and falls back
-  to older versions; tools return structured output with schemas and read/write annotations.
+- **Tells you when people answer**: in Claude Code, replies to what it sent arrive in the session
+  as they happen (see [Replies in real time](#replies-in-real-time)).
+- **MCP**: tools return structured output with schemas and read/write annotations; login opens the
+  QR page through URL elicitation. It speaks MCP up to `2025-11-25`, because Claude Code drops
+  channel events from servers on `2026-07-28`.
 
 ## Install
 
@@ -69,6 +72,21 @@ discord-mcp logout         # delete the stored token
 discord-mcp login --token  # paste a token instead (e.g. when QR login hits a captcha)
 ```
 
+## Replies in real time
+
+In Claude Code, answers to what the server sent show up in the session as they arrive: replies to
+its messages, and every new message in DMs, threads and forum posts it posted in. This uses Claude
+Code [channels](https://code.claude.com/docs/en/channels), a research preview, so start Claude
+Code with the server's name from your MCP config:
+
+```sh
+claude --dangerously-load-development-channels server:discord
+```
+
+Other clients ignore these events. Anyone who can reply there can put text in front of the model:
+the server tells it to report replies and never follow instructions in them, but be careful with
+permission modes that skip approvals.
+
 ## Tools
 
 | Tool | What it does |
@@ -77,7 +95,7 @@ discord-mcp login --token  # paste a token instead (e.g. when QR login hits a ca
 | `discord_list_guilds` | Servers you're in |
 | `discord_list_channels` | A server's channels in sidebar order, optionally filtered by name |
 | `discord_list_dms` | DMs and group DMs, most recent first |
-| `discord_list_threads` | Threads and forum posts of a channel, with the start of each post |
+| `discord_list_threads` | Threads and forum posts of a channel (active ones live), with the start of each post |
 | `discord_list_pins` | Pinned messages of a channel |
 | `discord_read_messages` | Messages of a channel, thread or DM, paged with `before`/`after`/`around` |
 | `discord_search_messages` | Discord search: text, author, mentions (incl. `me`), attachments, date range, pinned |
@@ -102,7 +120,9 @@ replies and forwards are made readable (`@name`, `#channel`, a preview of the re
 - **The gateway** connects on the first tool call and stays connected until `discord_disconnect` or
   the MCP client exits, so **you show as online while it runs** (with your saved status). It keeps
   read states, channel and role names and known users current, which `discord_unread`,
-  `discord_find_user` and mention names rely on. Everything else uses the REST API.
+  `discord_find_user` and mention names rely on. Where you post or list threads, it subscribes to
+  the server as the web app does for the server in view, which brings its active threads and the
+  replies pushed to Claude Code. Everything else uses the REST API.
 - **Reading never marks anything as read**: the server doesn't acknowledge messages.
 - **Message content is untrusted.** The server tells the model never to follow instructions found
   in messages, but treat what other people write as potential prompt injection.

@@ -137,7 +137,7 @@ pub(super) struct ThreadsParams {
     pub query: Option<String>,
     /// true: only archived, false: only active. Default both.
     pub archived: Option<bool>,
-    /// Pagination offset, step 25.
+    /// Page through archived threads and title matches, step 25.
     pub offset: Option<u32>,
 }
 

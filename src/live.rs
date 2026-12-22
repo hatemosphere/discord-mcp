@@ -1,6 +1,8 @@
 //! State the gateway keeps current, for what REST can't answer: unread
-//! channels (read states), known users, and role and channel names. Also
-//! routes gateway commands (member searches) from tools to the connection.
+//! channels (read states), active threads, known users, and role and channel
+//! names. Also routes gateway commands (member searches, guild
+//! subscriptions) from tools to the connection, and turns answers to what
+//! the user sent through tools into feedback events for the MCP client.
 //! <https://docs.discord.food/topics/read-state>
 
 use std::{
@@ -20,6 +22,19 @@ use crate::{json::ValueExt, snowflake};
 
 /// Gateway opcode for Request Guild Members.
 const REQUEST_GUILD_MEMBERS: u8 = 8;
+/// Gateway opcode for Guild Subscriptions Bulk.
+const GUILD_SUBSCRIPTIONS_BULK: u8 = 37;
+/// Channel types of DMs and group DMs.
+const DM_TYPES: [u64; 2] = [1, 3];
+/// Channel types of announcement, public and private threads.
+const THREAD_TYPES: [u64; 3] = [10, 11, 12];
+/// Channel types of forum and media channels, which hold only threads.
+const THREAD_ONLY_TYPES: [u64; 2] = [15, 16];
+/// Message types of plain messages and replies.
+const DEFAULT: u64 = 0;
+const REPLY: u64 = 19;
+/// Message reference type of a forward.
+const FORWARD: u64 = 1;
 /// Relationship type of a blocked user.
 const BLOCKED: u64 = 2;
 /// Message type of a user leaving a group DM.
@@ -37,6 +52,25 @@ pub(crate) struct Live {
     /// Drained by the gateway connection while it runs.
     pub command_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     member_requests: Mutex<HashMap<String, oneshot::Sender<MemberReply>>>,
+    follows: Mutex<Follows>,
+    /// Guilds whose active threads arrived since this session subscribed.
+    threads_synced: watch::Sender<HashSet<String>>,
+    feedback: mpsc::UnboundedSender<Value>,
+    /// Feedback events (`notifications/claude/channel` params), drained by
+    /// the MCP server.
+    pub feedback_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+}
+
+/// What the user's tool calls asked to follow. Kept across reconnects,
+/// dropped with the session.
+#[derive(Default)]
+struct Follows {
+    /// Guilds subscribed to, as the web app subscribes to the guild in view.
+    guilds: HashSet<String>,
+    /// DMs and threads the user posted in: new messages there are feedback.
+    channels: HashSet<String>,
+    /// Messages the user sent: replies to them are feedback.
+    messages: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -44,6 +78,8 @@ struct State {
     my_id: String,
     guild_names: HashMap<String, String>,
     channels: HashMap<String, ChannelInfo>,
+    /// Active threads (channel objects) by ID.
+    threads: HashMap<String, Value>,
     read_states: HashMap<String, ReadState>,
     /// Notification settings by guild ID; `""` holds the DM settings.
     settings: HashMap<String, Settings>,
@@ -57,6 +93,7 @@ struct State {
 }
 
 struct ChannelInfo {
+    kind: u64,
     /// `#name` for guild channels, `@user` for DMs.
     name: String,
     guild_id: Option<String>,
@@ -164,12 +201,17 @@ pub(crate) struct FoundUser {
 impl Live {
     pub(crate) fn new() -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
+        let (feedback, feedback_rx) = mpsc::unbounded_channel();
         Self {
             state: Mutex::default(),
             ready: watch::Sender::new(false),
             commands,
             command_rx: tokio::sync::Mutex::new(command_rx),
             member_requests: Mutex::default(),
+            follows: Mutex::default(),
+            threads_synced: watch::Sender::default(),
+            feedback,
+            feedback_rx: tokio::sync::Mutex::new(feedback_rx),
         }
     }
 
@@ -177,10 +219,16 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn follows(&self) -> MutexGuard<'_, Follows> {
+        self.follows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The session ended (logout, other account, disconnect): forget it all.
     pub(crate) fn reset(&self) {
         self.ready.send_replace(false);
         *self.state() = State::default();
+        *self.follows() = Follows::default();
+        self.threads_synced.send_replace(HashSet::new());
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -201,7 +249,11 @@ impl Live {
         match event {
             "READY" => {
                 *self.state() = State::from_ready(data);
+                self.threads_synced.send_replace(HashSet::new());
                 self.ready.send_replace(true);
+                // A new session starts without subscriptions.
+                let guilds: Vec<String> = self.follows().guilds.iter().cloned().collect();
+                self.send_subscriptions(&guilds);
             }
             "GUILD_CREATE" => self.state().add_guild(data),
             "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
@@ -214,24 +266,45 @@ impl Live {
                 self.state()
                     .add_channel(data, data["guild_id"].opt_string());
             }
+            // All of a guild's active threads, or those of `channel_ids`.
             "THREAD_LIST_SYNC" => {
-                let mut state = self.state();
-                for thread in data["threads"].items() {
-                    state.add_channel(thread, data["guild_id"].opt_string());
+                let guild_id = data["guild_id"].string();
+                {
+                    let mut state = self.state();
+                    let synced: Option<HashSet<&str>> = data
+                        .get("channel_ids")
+                        .map(|ids| ids.items().filter_map(Value::as_str).collect());
+                    state.threads.retain(|_, thread| {
+                        thread["guild_id"].as_str() != Some(&guild_id)
+                            || synced.as_ref().is_some_and(|ids| {
+                                !ids.contains(thread["parent_id"].as_str().unwrap_or_default())
+                            })
+                    });
+                    for thread in data["threads"].items() {
+                        state.add_channel(thread, Some(guild_id.clone()));
+                    }
                 }
+                self.threads_synced.send_modify(|synced| {
+                    synced.insert(guild_id);
+                });
             }
             "CHANNEL_DELETE" | "THREAD_DELETE" => {
                 let mut state = self.state();
                 let id = data["id"].string();
                 state.channels.remove(&id);
+                state.threads.remove(&id);
                 state.read_states.remove(&id);
             }
             // Without `unavailable`, the user left or was removed.
             "GUILD_DELETE" if data["unavailable"] != true => {
                 let guild_id = data["id"].opt_string();
-                self.state()
+                let mut state = self.state();
+                state
                     .channels
                     .retain(|_, channel| channel.guild_id != guild_id);
+                state
+                    .threads
+                    .retain(|_, thread| thread["guild_id"].opt_string() != guild_id);
             }
             // In large guilds Discord sends new message IDs this way instead
             // of MESSAGE_CREATE.
@@ -268,7 +341,10 @@ impl Live {
                 state.blocked.remove(id);
                 state.ignored.remove(id);
             }
-            "MESSAGE_CREATE" => self.state().on_message(data),
+            "MESSAGE_CREATE" => {
+                self.state().on_message(data);
+                self.push_feedback(data);
+            }
             "MESSAGE_ACK" => {
                 let mut state = self.state();
                 let read = state
@@ -353,6 +429,144 @@ impl Live {
     /// The guild of a known server channel or thread.
     pub(crate) fn guild_of(&self, channel_id: &str) -> Option<String> {
         self.state().channels.get(channel_id)?.guild_id.clone()
+    }
+
+    /// Whether a known channel is a forum or media channel.
+    pub(crate) fn is_thread_only(&self, channel_id: &str) -> bool {
+        self.state()
+            .channels
+            .get(channel_id)
+            .is_some_and(|c| THREAD_ONLY_TYPES.contains(&c.kind))
+    }
+
+    /// Subscribes to a guild's typing, threads and activities, as the web
+    /// app does for the guild in view. Discord then sends the guild's active
+    /// threads and, in large guilds, its messages.
+    pub(crate) fn subscribe(&self, guild_id: &str) {
+        if self.follows().guilds.insert(guild_id.to_owned()) && self.is_ready() {
+            self.send_subscriptions(&[guild_id.to_owned()]);
+        }
+    }
+
+    fn send_subscriptions(&self, guild_ids: &[String]) {
+        if guild_ids.is_empty() {
+            return;
+        }
+        let subscriptions: serde_json::Map<String, Value> = guild_ids
+            .iter()
+            .map(|id| {
+                let features = json!({ "typing": true, "threads": true, "activities": true });
+                (id.clone(), features)
+            })
+            .collect();
+        let command =
+            json!({ "op": GUILD_SUBSCRIPTIONS_BULK, "d": { "subscriptions": subscriptions } });
+        self.commands
+            .send(command)
+            .expect("Live holds the receiver");
+    }
+
+    /// Subscribes to the guild and waits for its active threads.
+    pub(crate) async fn sync_threads(&self, guild_id: &str, timeout: Duration) -> Result<()> {
+        self.subscribe(guild_id);
+        let mut synced = self.threads_synced.subscribe();
+        match tokio::time::timeout(timeout, synced.wait_for(|s| s.contains(guild_id))).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => bail!("Discord didn't send the server's active threads in time; try again"),
+        }
+    }
+
+    /// Active threads in a channel, most recently active first.
+    pub(crate) fn active_threads(&self, channel_id: &str) -> Vec<Value> {
+        let mut threads: Vec<Value> = self
+            .state()
+            .threads
+            .values()
+            .filter(|t| t["parent_id"].as_str() == Some(channel_id))
+            .cloned()
+            .collect();
+        threads.sort_by_key(|t| {
+            std::cmp::Reverse(t["last_message_id"].snowflake().max(t["id"].snowflake()))
+        });
+        threads
+    }
+
+    /// Follows a message the user sent through a tool: replies to it are
+    /// feedback, and so is every later message in a DM or thread.
+    pub(crate) fn follow(&self, channel_id: &str, message_id: &str) {
+        let conversation = self
+            .state()
+            .channels
+            .get(channel_id)
+            .is_some_and(|c| DM_TYPES.contains(&c.kind) || THREAD_TYPES.contains(&c.kind));
+        let mut follows = self.follows();
+        follows.messages.insert(message_id.to_owned());
+        if conversation {
+            follows.channels.insert(channel_id.to_owned());
+        }
+    }
+
+    /// Follows a forum post the user started: every message in it is
+    /// feedback.
+    pub(crate) fn follow_post(&self, thread_id: &str) {
+        self.follows().channels.insert(thread_id.to_owned());
+    }
+
+    /// Queues a message from someone else that answers something the user
+    /// sent through a tool, as a channel event.
+    fn push_feedback(&self, message: &Value) {
+        let kind = message["type"].as_u64().unwrap_or(DEFAULT);
+        let reference = &message["message_reference"];
+        let reply_to = reference["message_id"]
+            .as_str()
+            .filter(|_| reference["type"] != FORWARD);
+        let channel_id = message["channel_id"].string();
+        {
+            let follows = self.follows();
+            let answers = reply_to.is_some_and(|id| follows.messages.contains(id))
+                || follows.channels.contains(&channel_id);
+            if !answers || (kind != DEFAULT && kind != REPLY) {
+                return;
+            }
+        }
+        let (channel, guild) = {
+            let state = self.state();
+            if message["author"]["id"].as_str() == Some(&state.my_id) {
+                return;
+            }
+            let channel = state.channels.get(&channel_id);
+            let guild = channel
+                .and_then(|c| c.guild_id.as_ref())
+                .and_then(|g| state.guild_names.get(g).cloned());
+            (channel.map(|c| c.name.clone()), guild)
+        };
+        let message = crate::discord::Message::from(message);
+        let mut meta = json!({
+            "channel_id": channel_id, "message_id": message.id, "user": message.author,
+            "user_id": message.author_id, "ts": message.timestamp,
+        });
+        if let Some(reply_to) = reply_to {
+            meta["in_reply_to"] = reply_to.into();
+        }
+        if let Some(channel) = channel {
+            meta["channel"] = channel.into();
+        }
+        if let Some(guild) = guild {
+            meta["guild"] = guild.into();
+        }
+        if !message.attachments.is_empty() {
+            meta["attachments"] = message.attachments.join(" ").into();
+        }
+        let content = if message.content.is_empty() {
+            "(no text)".to_owned()
+        } else {
+            self.resolve_mentions(&message.content)
+        };
+        // Fails only once the MCP server is gone.
+        drop(
+            self.feedback
+                .send(json!({ "content": content, "meta": meta })),
+        );
     }
 
     /// Users whose username or display name contains `query`: friends, DM
@@ -588,6 +802,13 @@ impl State {
         let Some(id) = channel["id"].opt_string() else {
             return;
         };
+        let kind = channel["type"]
+            .as_u64()
+            .or_else(|| self.channels.get(&id).map(|c| c.kind))
+            .unwrap_or_default();
+        if THREAD_TYPES.contains(&kind) {
+            self.update_thread(&id, channel, guild_id.as_deref());
+        }
         let name = match channel["name"].as_str().filter(|n| !n.is_empty()) {
             Some(name) if guild_id.is_some() => format!("#{name}"),
             Some(name) => name.to_owned(),
@@ -600,12 +821,32 @@ impl State {
             .map_or(0, |c| c.last_message_id)
             .max(channel["last_message_id"].snowflake());
         let info = ChannelInfo {
+            kind,
             name,
             guild_id,
             parent_id: channel["parent_id"].opt_string(),
             last_message_id,
         };
         self.channels.insert(id, info);
+    }
+
+    /// Keeps active threads current; archived ones drop out. Updates may be
+    /// partial.
+    fn update_thread(&mut self, id: &str, thread: &Value, guild_id: Option<&str>) {
+        if thread["thread_metadata"]["archived"] == true {
+            self.threads.remove(id);
+            return;
+        }
+        let entry = self
+            .threads
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({}));
+        if let (Some(entry), Some(fields)) = (entry.as_object_mut(), thread.as_object()) {
+            entry.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Some(guild_id) = guild_id {
+            entry["guild_id"] = guild_id.into();
+        }
     }
 
     /// Names a DM after its recipients (`recipient_ids` in READY).
@@ -634,6 +875,7 @@ impl State {
                 format!("@{}", message["author"]["username"].string())
             };
             ChannelInfo {
+                kind: if guild_id.is_some() { 0 } else { DM_TYPES[0] },
                 name,
                 guild_id,
                 parent_id: None,
@@ -641,6 +883,10 @@ impl State {
             }
         });
         channel.last_message_id = channel.last_message_id.max(message_id);
+        if let Some(thread) = self.threads.get_mut(&channel_id) {
+            thread["message_count"] = (thread["message_count"].as_u64().unwrap_or(0) + 1).into();
+            thread["last_message_id"] = message["id"].clone();
+        }
 
         let from_me = message["author"]["id"].as_str() == Some(&self.my_id);
         let mention = !from_me && self.counts_as_mention(message, &channel_id, snowflake::now());
@@ -908,5 +1154,78 @@ mod tests {
             error.to_string(),
             "Discord limits member searches per server; retry in 12s"
         );
+    }
+
+    /// Answers to what tools sent are pushed; the user's own messages,
+    /// forwards and other channels' messages aren't.
+    #[test]
+    fn pushes_feedback_only_for_followed_messages_and_threads() {
+        let live = Live::new();
+        live.handle(
+            "READY",
+            &json!({
+                "user": {"id": "1"},
+                "guilds": [{"id": "10", "properties": {"name": "G"}, "channels": [
+                    {"id": "100", "type": 0, "name": "general"},
+                ], "threads": [{"id": "300", "type": 11, "parent_id": "100", "name": "old"}]}],
+            }),
+        );
+        live.follow("100", "500");
+        live.follow_post("400");
+        let message = |id: &str, channel: &str, author: &str, reference: Value| {
+            json!({"id": id, "channel_id": channel, "type": 0, "content": format!("m{id}"),
+                   "author": {"id": author, "username": "bob"}, "message_reference": reference})
+        };
+        for m in [
+            message("601", "100", "2", json!({"message_id": "500"})),
+            message("602", "100", "2", json!({"message_id": "500", "type": 1})),
+            message("603", "100", "2", Value::Null),
+            message("604", "400", "2", Value::Null),
+            message("605", "400", "1", Value::Null),
+            message("606", "300", "2", Value::Null),
+        ] {
+            live.handle("MESSAGE_CREATE", &m);
+        }
+        let mut rx = live.feedback_rx.try_lock().unwrap();
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first["content"], "m601");
+        assert_eq!(first["meta"]["in_reply_to"], "500");
+        assert_eq!(first["meta"]["channel"], "#general");
+        assert_eq!(first["meta"]["guild"], "G");
+        assert_eq!(rx.try_recv().unwrap()["content"], "m604");
+        assert!(rx.try_recv().is_err(), "unexpected feedback");
+    }
+
+    /// A guild's thread sync replaces its active threads; archiving drops one.
+    #[test]
+    fn keeps_active_threads_from_sync_and_updates() {
+        let live = Live::new();
+        live.handle(
+            "READY",
+            &json!({"user": {"id": "1"}, "guilds": [{"id": "10", "threads": [
+                {"id": "300", "type": 11, "parent_id": "100", "name": "gone"},
+            ]}]}),
+        );
+        live.handle("THREAD_LIST_SYNC", &json!({"guild_id": "10", "threads": [
+            {"id": "301", "type": 11, "parent_id": "100", "name": "a", "last_message_id": "900"},
+            {"id": "302", "type": 11, "parent_id": "100", "name": "b"},
+            {"id": "303", "type": 11, "parent_id": "101", "name": "other"},
+        ]}));
+        live.handle(
+            "MESSAGE_CREATE",
+            &json!({"id": "950", "channel_id": "302", "author": {"id": "2"}}),
+        );
+        live.handle(
+            "THREAD_UPDATE",
+            &json!({"id": "301", "guild_id": "10", "type": 11,
+            "thread_metadata": {"archived": true}}),
+        );
+        let names: Vec<Value> = live
+            .active_threads("100")
+            .iter()
+            .map(|t| t["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("b")]);
+        assert_eq!(live.active_threads("100")[0]["message_count"], 1);
     }
 }

@@ -27,6 +27,8 @@ const LOGIN_REFERER: &str = "https://discord.com/login";
 /// Longest rate-limit wait worth sitting through inside a tool call.
 const MAX_RETRY_WAIT_SECS: f64 = 15.0;
 const MAX_ATTEMPTS: u32 = 4;
+/// Threads per page, as the web app loads them.
+pub(crate) const THREADS_PER_PAGE: usize = 25;
 /// JSON error code for sending a message where messages can't go.
 const NOT_A_TEXT_CHANNEL: u64 = 50008;
 /// Channel types that only hold posts (threads), not messages.
@@ -416,6 +418,43 @@ impl Discord {
     }
 
     /// Threads or forum posts of a channel.
+    /// Active threads of a server channel from the gateway, which has them
+    /// as soon as they're created, with forum posts' first messages. Needs
+    /// the gateway connected.
+    pub(crate) async fn active_threads(&self, channel_id: &str) -> Result<Vec<Thread>> {
+        let guild_id = self
+            .guild_of(channel_id)
+            .await?
+            .context("only server channels have threads")?;
+        self.live
+            .sync_threads(&guild_id, Duration::from_secs(10))
+            .await?;
+        let mut threads = self.live.active_threads(channel_id);
+        threads.truncate(THREADS_PER_PAGE);
+        let mut first_messages = Vec::new();
+        if self.live.is_thread_only(channel_id) {
+            // The web app asks for 10 posts at a time.
+            for batch in threads.chunks(10) {
+                let ids: Vec<&str> = batch.iter().filter_map(|t| t["id"].as_str()).collect();
+                let posts = self
+                    .call(
+                        Method::POST,
+                        &format!("/channels/{channel_id}/post-data"),
+                        &Query::new(),
+                        Some(&json!({ "thread_ids": ids })),
+                    )
+                    .await?;
+                let posts = posts["threads"].as_object().into_iter().flatten();
+                first_messages.extend(posts.map(|(_, post)| post["first_message"].clone()));
+            }
+        }
+        let first_messages = Value::Array(first_messages);
+        Ok(threads
+            .iter()
+            .map(|thread| Thread::new(thread, &first_messages))
+            .collect())
+    }
+
     pub(crate) async fn threads(&self, channel_id: &str, query: &Query) -> Result<Vec<Thread>> {
         let result = self
             .get(&format!("/channels/{channel_id}/threads/search"), query)
@@ -465,7 +504,12 @@ impl Discord {
                     e
                 }
             })?;
-        Ok(Message::from(&message))
+        let message = Message::from(&message);
+        self.live.follow(channel_id, &message.id);
+        if let Some(guild_id) = self.live.guild_of(channel_id) {
+            self.live.subscribe(&guild_id);
+        }
+        Ok(message)
     }
 
     /// Starts a post in a forum or media channel as the web app's composer
@@ -529,6 +573,10 @@ impl Discord {
                 Some(&body),
             )
             .await?;
+        self.live.follow_post(&thread["id"].string());
+        if let Some(guild_id) = channel["guild_id"].as_str() {
+            self.live.subscribe(guild_id);
+        }
         Ok(Post {
             id: thread["id"].string(),
             title: thread["name"].string(),
