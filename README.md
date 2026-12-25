@@ -37,6 +37,15 @@ Needs a Rust toolchain plus `cmake` and a C/C++ compiler (for BoringSSL).
 cargo install --git https://github.com/hatemosphere/discord-mcp --locked
 ```
 
+On Windows (MSVC) the build also needs:
+
+- [NASM](https://www.nasm.us/) on `PATH`, else BoringSSL stops at `No CMAKE_ASM_NASM_COMPILER could
+  be found`.
+- `libclang.dll`, else bindgen stops at `Unable to find libclang`. If LLVM is not installed, the
+  PyPI package `libclang` has the DLL alone; point `LIBCLANG_PATH` at its folder.
+
+Built and logged in on Windows 11 with NASM 3.02 and libclang 18.1.1.
+
 Add it to your MCP client as a stdio server. Claude Code:
 
 ```sh
