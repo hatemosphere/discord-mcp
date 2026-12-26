@@ -229,11 +229,19 @@ impl DiscordServer {
             .set_opt("mentions", mentions)
             .set_opt(
                 "max_id",
-                p.before.as_deref().map(snowflake::parse).transpose().map_err(|e| e.to_string())?,
+                p.before
+                    .as_deref()
+                    .map(snowflake::parse)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
             )
             .set_opt(
                 "min_id",
-                p.after.as_deref().map(snowflake::parse).transpose().map_err(|e| e.to_string())?,
+                p.after
+                    .as_deref()
+                    .map(snowflake::parse)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
             )
             .set_opt("pinned", p.pinned)
             .set_opt("offset", p.offset);
